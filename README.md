@@ -25,11 +25,13 @@ Outline Wiki ([getoutline.com](https://www.getoutline.com) / self-hosted Outline
 
 ## Installation / インストール方法
 
-In RefMD, open **Settings → Plugins** (or **Workspace settings → Plugins**), click **Install → From URL**, and enter:
+In RefMD (**Desktop** or **Web**), open **Settings → Plugins** (or **Workspace settings → Plugins**), click **Install → From URL**, and enter the GitHub Pages URL (served with `Access-Control-Allow-Origin: *` for RefMD Web compatibility):
 
 ```text
-https://github.com/munenick/refmd-outline-plugin/releases/latest/download/refmd_outline_plugin.wasm
+https://munenick.github.io/refmd-outline-plugin/refmd_outline_plugin.wasm
 ```
+
+*(Direct binaries and SHA-384 checksums are also archived on [GitHub Releases](https://github.com/MuNeNiCK/refmd-outline-plugin/releases).)*
 
 ### Required Capability Grants / 権限の付与
 
@@ -50,8 +52,8 @@ After installing, grant the following permissions to the plugin in RefMD:
 4. Choose your **Target Collection**, **Workspace Folder** (default: `Outline`), and **Sync Direction**, then click **Save settings**.
 5. Click the **Outline: Synchronize now** button in the ribbon or open the **Outline** right-sidebar panel!
 
-> **Note for RefMD Web Client (CORS)**:
-> On RefMD Desktop, requests connect directly over HTTPS to any Outline server. On RefMD Web, browser workers require the target Outline server to allow cross-origin requests via CORS headers (for self-hosted Outline, add CORS headers on your reverse proxy if using RefMD Web).
+> **Note for RefMD Web Client (Outline API CORS)**:
+> Installing `.wasm` via the `munenick.github.io` URL above works directly on both RefMD Desktop and Web. When communicating with your Outline server from RefMD Web, browser workers require your Outline server's `/api/*` endpoint to allow cross-origin requests via CORS headers.
 
 ---
 
