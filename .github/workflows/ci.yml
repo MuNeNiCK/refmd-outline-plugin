@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build wasm32-wasip1 plugin
+        run: |
+          cargo build --target wasm32-wasip1 --release
+          cp target/wasm32-wasip1/release/refmd_outline_plugin.wasm refmd_outline_plugin.wasm
+          sha384sum refmd_outline_plugin.wasm > refmd_outline_plugin.wasm.sha384
+
+      - name: Upload built plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: refmd-outline-plugin
+          path: |
+            refmd_outline_plugin.wasm
+            refmd_outline_plugin.wasm.sha384

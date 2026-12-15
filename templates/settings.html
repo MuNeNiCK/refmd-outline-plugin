@@ -1,0 +1,144 @@
+<div class="outline-wrap">
+  <header class="outline-header">
+    <h2 class="outline-title">{{ t("settings.title") }}</h2>
+    <p class="outline-subtitle">{{ t("settings.subtitle") }}</p>
+  </header>
+
+  {% if status_message %}
+    <div class="outline-banner {{ status_kind }}">
+      <span>{{ status_message }}</span>
+    </div>
+  {% endif %}
+
+  <div class="outline-banner">
+    <refmd-icon name="sliders-horizontal"></refmd-icon>
+    <span>{{ origin_hint }}</span>
+  </div>
+
+  <section class="outline-card">
+    <div class="outline-field">
+      <label class="outline-label" for="field-base-url">{{ t("settings.base_url") }}</label>
+      <input
+        id="field-base-url"
+        class="outline-input"
+        type="text"
+        value="{{ base_url }}"
+        placeholder="{{ t('settings.base_url_placeholder') }}"
+      />
+    </div>
+
+    <div class="outline-field">
+      <div class="outline-label-row">
+        <label class="outline-label" for="field-api-token">{{ t("settings.api_token") }}</label>
+        {% if has_token %}
+          <span class="outline-badge active">{{ t("settings.token_saved") }}</span>
+        {% else %}
+          <span class="outline-badge">{{ t("settings.token_missing") }}</span>
+        {% endif %}
+      </div>
+      <input
+        id="field-api-token"
+        class="outline-input"
+        type="password"
+        value=""
+        placeholder="{{ t('settings.api_token_placeholder') }}"
+      />
+    </div>
+
+    <div class="outline-actions">
+      <button id="btn-test-connection" class="outline-btn" type="button">
+        <refmd-icon name="check"></refmd-icon>
+        <span>{{ t("settings.test_connection") }}</span>
+      </button>
+      <button id="btn-load-collections" class="outline-btn" type="button">
+        <refmd-icon name="refresh-cw"></refmd-icon>
+        <span>{{ t("settings.load_collections") }}</span>
+      </button>
+      {% if has_token %}
+        <button id="btn-forget-token" class="outline-btn danger" type="button">
+          <refmd-icon name="trash"></refmd-icon>
+          <span>{{ t("settings.forget_token") }}</span>
+        </button>
+      {% endif %}
+    </div>
+  </section>
+
+  <section class="outline-card">
+    {% if collections | length > 0 %}
+      <div class="outline-field">
+        <label class="outline-label" for="field-collection-select">{{ t("settings.collection") }}</label>
+        <select id="field-collection-select" class="outline-input">
+          <option value="">{{ t("settings.collection_none") }}</option>
+          {% for col in collections %}
+            <option value="{{ col.id }}" {% if col.id == collection_id %}selected{% endif %}>
+              {{ col.name }}
+            </option>
+          {% endfor %}
+        </select>
+      </div>
+    {% endif %}
+
+    <div class="outline-field">
+      <label class="outline-label" for="field-collection-id">{{ t("settings.collection_id_manual") }}</label>
+      <input
+        id="field-collection-id"
+        class="outline-input"
+        type="text"
+        value="{{ collection_id }}"
+        placeholder="{{ t('settings.collection_id_placeholder') }}"
+      />
+    </div>
+
+    <div class="outline-field">
+      <label class="outline-label" for="field-target-folder">{{ t("settings.target_folder") }}</label>
+      <input
+        id="field-target-folder"
+        class="outline-input"
+        type="text"
+        value="{{ target_folder }}"
+        placeholder="{{ t('settings.target_folder_placeholder') }}"
+      />
+      <span class="outline-help">{{ t("settings.target_folder_help") }}</span>
+    </div>
+
+    <div class="outline-field">
+      <label class="outline-label" for="field-sync-mode">{{ t("settings.sync_mode") }}</label>
+      <select id="field-sync-mode" class="outline-input">
+        <option value="bidirectional" {% if sync_mode == "bidirectional" %}selected{% endif %}>
+          {{ t("settings.mode_bidirectional") }}
+        </option>
+        <option value="pull_only" {% if sync_mode == "pull_only" %}selected{% endif %}>
+          {{ t("settings.mode_pull_only") }}
+        </option>
+        <option value="push_only" {% if sync_mode == "push_only" %}selected{% endif %}>
+          {{ t("settings.mode_push_only") }}
+        </option>
+      </select>
+    </div>
+
+    <label class="outline-check-row" for="field-auto-sync">
+      <input
+        id="field-auto-sync"
+        type="checkbox"
+        {% if auto_sync %}checked{% endif %}
+      />
+      <span>{{ t("settings.auto_sync") }}</span>
+    </label>
+
+    <label class="outline-check-row" for="field-publish-on-create">
+      <input
+        id="field-publish-on-create"
+        type="checkbox"
+        {% if publish_on_create %}checked{% endif %}
+      />
+      <span>{{ t("settings.publish_on_create") }}</span>
+    </label>
+
+    <div class="outline-actions">
+      <button id="btn-save-settings" class="outline-btn primary" type="button">
+        <refmd-icon name="check"></refmd-icon>
+        <span>{{ t("settings.save") }}</span>
+      </button>
+    </div>
+  </section>
+</div>

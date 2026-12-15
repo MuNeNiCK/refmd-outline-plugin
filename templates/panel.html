@@ -1,0 +1,102 @@
+<div class="outline-panel">
+  <div class="outline-header-row">
+    <h3 class="outline-title">{{ t("panel.title") }}</h3>
+    <span class="outline-badge active">{{ tracked_count }}</span>
+  </div>
+
+  {% if status_message %}
+    <div class="outline-banner {{ status_kind }}">
+      <span>{{ status_message }}</span>
+    </div>
+  {% endif %}
+
+  {% if not configured %}
+    <div class="outline-banner warn">
+      <span>{{ t("panel.not_configured") }}</span>
+    </div>
+  {% endif %}
+
+  <div class="outline-actions">
+    <button id="panel-sync-now" class="outline-btn primary" type="button">
+      <refmd-icon name="refresh-cw"></refmd-icon>
+      <span>{{ t("panel.sync_now") }}</span>
+    </button>
+    <button id="panel-test" class="outline-btn" type="button">
+      <refmd-icon name="check"></refmd-icon>
+      <span>{{ t("panel.test") }}</span>
+    </button>
+  </div>
+
+  <section class="outline-card">
+    <div class="outline-meta-grid">
+      <div class="outline-meta-row">
+        <span class="outline-meta-key">{{ t("panel.server") }}</span>
+        <span class="outline-meta-val">{{ base_url }}</span>
+      </div>
+      <div class="outline-meta-row">
+        <span class="outline-meta-key">{{ t("panel.collection") }}</span>
+        <span class="outline-meta-val">{{ collection_label }}</span>
+      </div>
+      <div class="outline-meta-row">
+        <span class="outline-meta-key">{{ t("panel.folder") }}</span>
+        <span class="outline-meta-val">
+          {% if target_folder %}{{ target_folder }}{% else %}{{ t("panel.folder_root") }}{% endif %}
+        </span>
+      </div>
+      <div class="outline-meta-row">
+        <span class="outline-meta-key">{{ t("panel.mode") }}</span>
+        <span class="outline-meta-val">{{ mode_label }}</span>
+      </div>
+      <div class="outline-meta-row">
+        <span class="outline-meta-key">{{ t("panel.tracked") }}</span>
+        <span class="outline-meta-val">{{ tracked_count }}</span>
+      </div>
+      {% if excluded_count > 0 %}
+        <div class="outline-meta-row">
+          <span class="outline-meta-key">{{ t("panel.excluded") }}</span>
+          <span class="outline-meta-val">{{ excluded_count }}</span>
+        </div>
+      {% endif %}
+      <div class="outline-meta-row">
+        <span class="outline-meta-key">{{ t("panel.last_sync") }}</span>
+        <span class="outline-meta-val">
+          {% if last_sync_ms > 0 %}
+            {{ last_sync_ms | date("%Y/%m/%d %H:%M") }}
+          {% else %}
+            {{ t("panel.never") }}
+          {% endif %}
+        </span>
+      </div>
+    </div>
+
+    {% if excluded_count > 0 %}
+      <div class="outline-actions">
+        <button id="panel-reinclude" class="outline-btn" type="button">
+          <refmd-icon name="plus"></refmd-icon>
+          <span>{{ t("panel.reinclude") }}</span>
+        </button>
+      </div>
+    {% endif %}
+  </section>
+
+  <section class="outline-card">
+    <span class="outline-label">{{ t("panel.linked_docs") }}</span>
+    {% if linked_docs | length > 0 %}
+      <ul class="outline-doc-list">
+        {% for doc in linked_docs %}
+          <li class="outline-doc-row">
+            <div class="outline-doc-main">
+              <a class="outline-doc-link" href="refmd:{{ doc.refmd_id }}">{{ doc.title }}</a>
+              <span class="outline-doc-sub">{{ doc.path }} · rev {{ doc.revision }}</span>
+            </div>
+            {% if doc.external_url %}
+              <a class="outline-ext-link" href="{{ doc.external_url }}">{{ t("panel.open_outline") }}</a>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <span class="outline-help">{{ t("panel.no_linked_docs") }}</span>
+    {% endif %}
+  </section>
+</div>
