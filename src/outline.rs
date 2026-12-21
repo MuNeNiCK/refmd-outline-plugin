@@ -27,8 +27,6 @@ pub struct AuthInfo {
 pub struct OutlineCollection {
     pub id: String,
     pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,12 +76,6 @@ impl OutlineDocument {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OutlineSearchHit {
-    pub document: OutlineDocument,
-    pub context_snippet: String,
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct CreateOutlineDoc<'a> {
     pub title: &'a str,
@@ -121,28 +113,6 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
 
     pub fn origin(&self) -> String {
         extract_origin(&self.base_url)
-    }
-
-    pub fn external_doc_url(&self, relative_or_full: &str) -> Option<String> {
-        let trimmed = relative_or_full.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        if trimmed.starts_with("https://") {
-            return Some(trimmed.to_owned());
-        }
-        if trimmed.starts_with('/') {
-            return Some(format!(
-                "{}{}",
-                self.base_url.trim_end_matches('/'),
-                trimmed
-            ));
-        }
-        Some(format!(
-            "{}/doc/{}",
-            self.base_url.trim_end_matches('/'),
-            trimmed
-        ))
     }
 
     fn post_rpc<P: Serialize, R: DeserializeOwned>(
@@ -251,7 +221,6 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
                     collections.push(OutlineCollection {
                         id: id.to_owned(),
                         name: name.to_owned(),
-                        description: item["description"].as_str().map(str::to_owned),
                     });
                 }
             }
@@ -301,38 +270,6 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
         Ok(out)
     }
 
-    /// Lists recent documents across all collections (or one collection) for
-    /// initial search palette population.
-    pub fn list_recent_documents(
-        &self,
-        collection_id: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<OutlineDocument>, Error> {
-        let mut body = json!({
-            "limit": limit.min(PAGE_LIMIT),
-            "offset": 0,
-            "sort": "updatedAt",
-            "direction": "DESC",
-        });
-        if let Some(cid) = collection_id.filter(|s| !s.is_empty()) {
-            body["collectionId"] = Value::String(cid.to_owned());
-        }
-        let resp: Value = self.post_rpc("documents.list", &body)?;
-        let items = resp["data"].as_array().cloned().unwrap_or_default();
-        Ok(items
-            .iter()
-            .filter_map(OutlineDocument::from_api_json)
-            .filter(OutlineDocument::is_active)
-            .collect())
-    }
-
-    /// Fetches a single document by UUID or `urlId` via `POST /api/documents.info`.
-    pub fn get_document(&self, id: &str) -> Result<OutlineDocument, Error> {
-        let resp: Value = self.post_rpc("documents.info", &json!({ "id": id }))?;
-        OutlineDocument::from_api_json(&resp["data"])
-            .ok_or_else(|| Error::new("not_found", format!("Outline document {id} not found")))
-    }
-
     /// Creates a new document in Outline via `POST /api/documents.create`.
     pub fn create_document(&self, req: &CreateOutlineDoc<'_>) -> Result<OutlineDocument, Error> {
         let resp: Value = self.post_rpc("documents.create", req)?;
@@ -345,126 +282,5 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
         let resp: Value = self.post_rpc("documents.update", req)?;
         OutlineDocument::from_api_json(&resp["data"])
             .ok_or_else(|| Error::failed("Outline documents.update returned no document"))
-    }
-
-    /// Moves an Outline document under a new parent or collection via `POST /api/documents.move`.
-    pub fn move_document(
-        &self,
-        id: &str,
-        collection_id: &str,
-        parent_document_id: Option<&str>,
-    ) -> Result<(), Error> {
-        let _: Value = self.post_rpc(
-            "documents.move",
-            &json!({
-                "id": id,
-                "collectionId": collection_id,
-                "parentDocumentId": parent_document_id,
-            }),
-        )?;
-        Ok(())
-    }
-
-    /// Searches Outline documents via `POST /api/documents.search`.
-    pub fn search_documents(
-        &self,
-        query: &str,
-        collection_id: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<OutlineSearchHit>, Error> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(self
-                .list_recent_documents(collection_id, limit)?
-                .into_iter()
-                .map(|doc| OutlineSearchHit {
-                    context_snippet: first_line_preview(&doc.text),
-                    document: doc,
-                })
-                .collect());
-        }
-
-        let mut payload = json!({
-            "query": trimmed,
-            "limit": limit.min(25),
-        });
-        if let Some(cid) = collection_id.filter(|s| !s.is_empty()) {
-            payload["collectionId"] = Value::String(cid.to_owned());
-        }
-
-        let resp: Value = self.post_rpc("documents.search", &payload)?;
-        let items = resp["data"].as_array().cloned().unwrap_or_default();
-        let mut hits = Vec::with_capacity(items.len());
-        for entry in &items {
-            let doc_val = if entry.get("document").is_some() {
-                &entry["document"]
-            } else {
-                entry
-            };
-            if let Some(doc) = OutlineDocument::from_api_json(doc_val)
-                && doc.is_active()
-            {
-                let snippet = entry["context"]
-                    .as_str()
-                    .map(strip_html_tags)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| first_line_preview(&doc.text));
-                hits.push(OutlineSearchHit {
-                    document: doc,
-                    context_snippet: snippet,
-                });
-            }
-        }
-        Ok(hits)
-    }
-}
-
-/// Strips inline highlight tags (`<b>`, `</b>`, `<em>`, etc.) from Outline search snippets.
-pub fn strip_html_tags(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            '\n' | '\r' => {
-                if !in_tag && !out.ends_with(' ') {
-                    out.push(' ');
-                }
-            }
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out.trim().to_owned()
-}
-
-fn first_line_preview(markdown: &str) -> String {
-    markdown
-        .lines()
-        .map(|line| line.trim().trim_start_matches('#').trim())
-        .find(|line| !line.is_empty())
-        .map(|line| {
-            let mut chars = line.chars();
-            let preview: String = chars.by_ref().take(90).collect();
-            if chars.next().is_some() {
-                format!("{preview}…")
-            } else {
-                preview
-            }
-        })
-        .unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strips_highlight_tags_from_outline_search_context() {
-        assert_eq!(
-            strip_html_tags("Deploy the <b>Outline</b> sync\nplugin <em>today</em>"),
-            "Deploy the Outline sync plugin today"
-        );
     }
 }

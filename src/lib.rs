@@ -1,5 +1,4 @@
-//! Outline Wiki bidirectional synchronization, note publishing, and search-import
-//! plugin for RefMD (`me.munenick.outline`).
+//! Outline Wiki collection synchronization plugin for RefMD (`me.munenick.outline`).
 
 pub mod config;
 pub mod host_bridge;
@@ -9,21 +8,17 @@ pub mod sync;
 
 use std::collections::BTreeMap;
 
-use refmd_plugin_sdk::host::{OpenTarget, ViewAnswer};
+use refmd_plugin_sdk::host::ViewAnswer;
 use refmd_plugin_sdk::{Error, Plugin, view_key};
 use serde_json::{Value, json};
 
 use crate::config::{
-    CachedCollection, OutlineConfig, SyncMode, load_api_token, load_effective_config,
-    load_workspace_state, normalize_base_url, normalize_folder_path, save_api_token,
-    save_effective_config,
+    CachedCollection, OutlineConfig, SyncMode, load_api_token, load_config, normalize_base_url,
+    normalize_folder_path, sanitize_api_token, save_api_token, save_config,
 };
 use crate::host_bridge::{HostApi, SdkHost};
 use crate::outline::OutlineClient;
-use crate::sync::{
-    import_and_open_outline_document, is_markdown_kind, publish_single_document,
-    pull_single_document, reinclude_excluded_notes, synchronize_workspace, unlink_single_document,
-};
+use crate::sync::synchronize_workspace;
 
 refmd_plugin_sdk::manifest!(include_str!("../manifest.json"));
 
@@ -34,28 +29,18 @@ refmd_plugin_sdk::locales! {
 
 refmd_plugin_sdk::templates! {
     "settings" => include_str!("../templates/settings.html"),
-    "panel" => include_str!("../templates/panel.html"),
 }
 
 refmd_plugin_sdk::style!(include_str!("../style.css"));
 
 refmd_plugin_sdk::plugin!(crate::OutlinePlugin);
 
-const CHOICE_PUBLISH_PREFIX: &str = "publish-collection:";
-const CHOICE_SEARCH_PREFIX: &str = "search-outline:";
-
 #[derive(Clone, Debug, Default)]
 struct SettingsDraft {
     workspace: Option<String>,
     config: OutlineConfig,
+    saved_base_url: String,
     pending_token: String,
-    status_message: String,
-    status_kind: String,
-}
-
-#[derive(Clone, Debug, Default)]
-struct PanelState {
-    workspace: Option<String>,
     status_message: String,
     status_kind: String,
 }
@@ -65,7 +50,6 @@ pub struct OutlinePlugin {
     language: String,
     active_workspace: Option<String>,
     settings_views: BTreeMap<String, SettingsDraft>,
-    panel_views: BTreeMap<String, PanelState>,
 }
 
 impl Plugin for OutlinePlugin {
@@ -99,15 +83,12 @@ impl OutlinePlugin {
         match method {
             "plugin.activate" => Ok(Value::Null),
             "command.run" => self.handle_command(host, &params),
-            "choice.query" => self.handle_choice_query(host, &params),
-            "choice.chosen" => self.handle_choice_chosen(host, &params),
             "view.open" => self.handle_view_open(host, &params),
             "view.event" => self.handle_view_event(host, &params),
             "view.theme" => self.handle_view_theme(host, &params),
             "view.close" => {
                 let key = view_key(&params);
                 self.settings_views.remove(&key);
-                self.panel_views.remove(&key);
                 Ok(Value::Null)
             }
             "task.run" if params["task"] == "auto-sync" => self.handle_auto_sync_task(host),
@@ -144,8 +125,8 @@ impl OutlinePlugin {
         config: &OutlineConfig,
         override_token: Option<&str>,
     ) -> Result<OutlineClient<'a, H>, Error> {
-        let token = match override_token.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(tok) => tok.to_owned(),
+        let token = match override_token.and_then(sanitize_api_token) {
+            Some(tok) => tok,
             None => load_api_token(host)?
                 .ok_or_else(|| Error::invalid(locale::t(self.lang(), "error.missing_token")))?,
         };
@@ -159,262 +140,45 @@ impl OutlinePlugin {
 
     fn handle_command<H: HostApi>(&mut self, host: &H, params: &Value) -> Result<Value, Error> {
         let cmd = params["command"].as_str().unwrap_or_default();
-        let workspace = self.resolve_workspace(host, params);
-
-        match cmd {
-            "open-panel" => {
-                host.workspace_open(&OpenTarget {
-                    view: Some("outline-panel".to_owned()),
-                    place: Some("sidebar".to_owned()),
-                    ..OpenTarget::default()
-                })?;
-                Ok(Value::Null)
-            }
-            "sync-now" => {
-                let ws = workspace.ok_or_else(|| Error::invalid("No active workspace found"))?;
-                let cfg = load_effective_config(host, Some(&ws))?;
-                if cfg.collection_id.trim().is_empty() {
-                    let msg = locale::t(self.lang(), "error.missing_collection");
-                    self.notify_best_effort(host, &msg);
-                    return Err(Error::invalid(msg));
-                }
-                let client = self.client_for(host, &cfg, None)?;
-                let summary = synchronize_workspace(host, &client, &ws, &cfg)?;
-                let msg = self.format_sync_summary(&summary);
-                self.notify_best_effort(host, &msg);
-                Ok(Value::Null)
-            }
-            "publish-note" => {
-                let doc_id = params["document"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        Error::invalid(locale::t(self.lang(), "error.missing_document"))
-                    })?;
-                let cfg = load_effective_config(host, workspace.as_deref())?;
-                let client = self.client_for(host, &cfg, None)?;
-
-                if cfg.collection_id.trim().is_empty() {
-                    // Check if document is already linked; if not, open collection picker!
-                    if let Ok(res) =
-                        publish_single_document(host, &client, doc_id, None, cfg.publish_on_create)
-                    {
-                        let key = if res.created {
-                            "notify.published"
-                        } else {
-                            "notify.updated"
-                        };
-                        let msg = locale::t_with(self.lang(), key, &[("title", &res.title)]);
-                        self.notify_best_effort(host, &msg);
-                        return Ok(Value::Null);
-                    }
-                    return self.open_collection_choice(host, &cfg, doc_id);
-                }
-
-                let res = publish_single_document(
-                    host,
-                    &client,
-                    doc_id,
-                    Some(&cfg.collection_id),
-                    cfg.publish_on_create,
-                )?;
-                let key = if res.created {
-                    "notify.published"
-                } else {
-                    "notify.updated"
-                };
-                let msg = locale::t_with(self.lang(), key, &[("title", &res.title)]);
-                self.notify_best_effort(host, &msg);
-                Ok(Value::Null)
-            }
-            "publish-to-collection" => {
-                let doc_id = params["document"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        Error::invalid(locale::t(self.lang(), "error.missing_document"))
-                    })?;
-                let cfg = load_effective_config(host, workspace.as_deref())?;
-                self.open_collection_choice(host, &cfg, doc_id)
-            }
-            "pull-note" => {
-                let doc_id = params["document"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        Error::invalid(locale::t(self.lang(), "error.missing_document"))
-                    })?;
-                let cfg = load_effective_config(host, workspace.as_deref())?;
-                let client = self.client_for(host, &cfg, None)?;
-                let (title, had_conflict) = pull_single_document(host, &client, doc_id)?;
-                let msg = if had_conflict {
-                    locale::t_with(self.lang(), "notify.sync_conflicts", &[("conflicts", "1")])
-                } else {
-                    locale::t_with(self.lang(), "notify.pulled", &[("title", &title)])
-                };
-                self.notify_best_effort(host, &msg);
-                Ok(Value::Null)
-            }
-            "unlink-note" => {
-                let doc_id = params["document"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        Error::invalid(locale::t(self.lang(), "error.missing_document"))
-                    })?;
-                let title = unlink_single_document(host, doc_id)?;
-                let msg = locale::t_with(self.lang(), "notify.unlinked", &[("title", &title)]);
-                self.notify_best_effort(host, &msg);
-                Ok(Value::Null)
-            }
-            "search-import" => {
-                let ws = workspace.ok_or_else(|| Error::invalid("No active workspace found"))?;
-                let cfg = load_effective_config(host, Some(&ws))?;
-                let client = self.client_for(host, &cfg, None)?;
-                let initial_hits = client.search_documents("", None, 25)?;
-                let items: Vec<Value> = initial_hits
-                    .into_iter()
-                    .map(|hit| {
-                        json!({
-                            "id": hit.document.id,
-                            "label": hit.document.title,
-                            "detail": hit.context_snippet,
-                        })
-                    })
-                    .collect();
-                Ok(json!({
-                    "choice": {
-                        "id": format!("{CHOICE_SEARCH_PREFIX}{ws}"),
-                        "placeholder": locale::t(self.lang(), "choice.search_outline"),
-                        "search": "dynamic",
-                        "items": items,
-                    }
-                }))
-            }
-            _ => Err(Error::new("not_found", cmd)),
-        }
-    }
-
-    fn open_collection_choice<H: HostApi>(
-        &self,
-        host: &H,
-        cfg: &OutlineConfig,
-        doc_id: &str,
-    ) -> Result<Value, Error> {
-        let client = self.client_for(host, cfg, None)?;
-        let collections = client.list_collections()?;
-        let items: Vec<Value> = collections
-            .into_iter()
-            .map(|c| {
-                json!({
-                    "id": c.id,
-                    "label": c.name,
-                    "detail": c.description.unwrap_or_default(),
-                })
-            })
-            .collect();
-        Ok(json!({
-            "choice": {
-                "id": format!("{CHOICE_PUBLISH_PREFIX}{doc_id}"),
-                "placeholder": locale::t(self.lang(), "choice.pick_collection"),
-                "search": "filter",
-                "items": items,
-            }
-        }))
-    }
-
-    fn handle_choice_query<H: HostApi>(&self, host: &H, params: &Value) -> Result<Value, Error> {
-        let choice_id = params["choice"].as_str().unwrap_or_default();
-        let query = params["query"].as_str().unwrap_or_default();
-
-        if let Some(ws) = choice_id.strip_prefix(CHOICE_SEARCH_PREFIX) {
-            let cfg = load_effective_config(host, Some(ws))?;
-            let client = self.client_for(host, &cfg, None)?;
-            let hits = client.search_documents(query, None, 25)?;
-            let items: Vec<Value> = hits
-                .into_iter()
-                .map(|hit| {
-                    json!({
-                        "id": hit.document.id,
-                        "label": hit.document.title,
-                        "detail": hit.context_snippet,
-                    })
-                })
-                .collect();
-            return Ok(json!({ "items": items }));
+        if cmd != "sync-now" {
+            return Err(Error::new("not_found", cmd));
         }
 
-        Err(Error::new("not_found", choice_id))
-    }
-
-    fn handle_choice_chosen<H: HostApi>(&self, host: &H, params: &Value) -> Result<Value, Error> {
-        let choice_id = params["choice"].as_str().unwrap_or_default();
-        let item_id = params["item"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::invalid("No item chosen"))?;
-
-        if let Some(doc_id) = choice_id.strip_prefix(CHOICE_PUBLISH_PREFIX) {
-            let doc = host.document_get(doc_id)?;
-            let cfg = load_effective_config(host, Some(&doc.workspace))?;
-            let client = self.client_for(host, &cfg, None)?;
-            let res = publish_single_document(
-                host,
-                &client,
-                doc_id,
-                Some(item_id),
-                cfg.publish_on_create,
-            )?;
-            let key = if res.created {
-                "notify.published"
-            } else {
-                "notify.updated"
-            };
-            let msg = locale::t_with(self.lang(), key, &[("title", &res.title)]);
+        let ws = self
+            .resolve_workspace(host, params)
+            .ok_or_else(|| Error::invalid(locale::t(self.lang(), "error.missing_workspace")))?;
+        let cfg = load_config(host, Some(&ws))?;
+        if cfg.collection_id.trim().is_empty() {
+            let msg = locale::t(self.lang(), "error.missing_collection");
             self.notify_best_effort(host, &msg);
-            return Ok(Value::Null);
+            return Err(Error::invalid(msg));
         }
-
-        if let Some(ws) = choice_id.strip_prefix(CHOICE_SEARCH_PREFIX) {
-            let cfg = load_effective_config(host, Some(ws))?;
-            let client = self.client_for(host, &cfg, None)?;
-            let title =
-                import_and_open_outline_document(host, &client, ws, &cfg.target_folder, item_id)?;
-            let msg = locale::t_with(self.lang(), "notify.imported", &[("title", &title)]);
-            self.notify_best_effort(host, &msg);
-            return Ok(Value::Null);
-        }
-
-        Err(Error::new("not_found", choice_id))
+        let client = self.client_for(host, &cfg, None)?;
+        let summary = synchronize_workspace(host, &client, &ws, &cfg)?;
+        let msg = self.format_sync_summary(&summary);
+        self.notify_best_effort(host, &msg);
+        Ok(Value::Null)
     }
 
     fn handle_view_open<H: HostApi>(&mut self, host: &H, params: &Value) -> Result<Value, Error> {
         let key = view_key(params);
         let view_name = params["view"].as_str().unwrap_or_default();
         let place = params["place"].as_str().unwrap_or_default();
-        let workspace = self.resolve_workspace(host, params);
 
         if place == "settings" || view_name == "settings" {
-            let cfg = load_effective_config(host, workspace.as_deref())?;
+            let workspace = self.resolve_workspace(host, params);
+            let cfg = load_config(host, workspace.as_deref())?;
+            let saved_base_url = cfg.base_url.clone();
             let draft = SettingsDraft {
                 workspace,
                 config: cfg,
+                saved_base_url,
                 pending_token: String::new(),
                 status_message: String::new(),
                 status_kind: String::new(),
             };
             self.settings_views.insert(key.clone(), draft);
             return self.render_settings_view(host, &key);
-        }
-
-        if view_name == "outline-panel" {
-            let state = PanelState {
-                workspace,
-                status_message: String::new(),
-                status_kind: String::new(),
-            };
-            self.panel_views.insert(key.clone(), state);
-            return self.render_panel_view(host, &key);
         }
 
         Err(Error::new("not_found", view_name))
@@ -425,25 +189,24 @@ impl OutlinePlugin {
         if self.settings_views.contains_key(&key) {
             return self.render_settings_view(host, &key);
         }
-        if self.panel_views.contains_key(&key) {
-            return self.render_panel_view(host, &key);
-        }
         Ok(Value::Null)
     }
 
     fn handle_view_event<H: HostApi>(&mut self, host: &H, params: &Value) -> Result<Value, Error> {
         let key = view_key(params);
         let view_name = params["view"].as_str().unwrap_or_default();
-        let workspace = self.resolve_workspace(host, params);
 
         if view_name == "settings" || self.settings_views.contains_key(&key) {
             if !self.settings_views.contains_key(&key) {
-                let cfg = load_effective_config(host, workspace.as_deref())?;
+                let workspace = self.resolve_workspace(host, params);
+                let cfg = load_config(host, workspace.as_deref())?;
+                let saved_base_url = cfg.base_url.clone();
                 self.settings_views.insert(
                     key.clone(),
                     SettingsDraft {
                         workspace,
                         config: cfg,
+                        saved_base_url,
                         ..SettingsDraft::default()
                     },
                 );
@@ -452,21 +215,32 @@ impl OutlinePlugin {
             return self.render_settings_view(host, &key);
         }
 
-        if view_name == "outline-panel" || self.panel_views.contains_key(&key) {
-            if !self.panel_views.contains_key(&key) {
-                self.panel_views.insert(
-                    key.clone(),
-                    PanelState {
-                        workspace,
-                        ..PanelState::default()
-                    },
-                );
-            }
-            self.apply_panel_event(host, &key, &params["event"]);
-            return self.render_panel_view(host, &key);
-        }
-
         Err(Error::new("not_found", view_name))
+    }
+
+    /// Persists the current draft config (and pending API token if present).
+    /// Always saves `OutlineConfig` via `settings.set` first so URL/folder/mode
+    /// changes are never lost if `credentials` is not yet granted.
+    fn persist_draft<H: HostApi>(
+        host: &H,
+        draft: &mut SettingsDraft,
+    ) -> Result<Option<String>, Error> {
+        let clean_url = normalize_base_url(&draft.config.base_url)?;
+        if !draft.saved_base_url.is_empty() && clean_url != draft.saved_base_url {
+            draft.config.cached_collections.clear();
+        }
+        draft.config.base_url = clean_url;
+        let saved = save_config(host, &draft.config)?;
+        draft.saved_base_url = saved.base_url.clone();
+        draft.config = saved;
+
+        let mut persisted_token = None;
+        if let Some(tok) = sanitize_api_token(&draft.pending_token) {
+            save_api_token(host, Some(&tok))?;
+            draft.pending_token.clear();
+            persisted_token = Some(tok);
+        }
+        Ok(persisted_token)
     }
 
     fn apply_settings_event<H: HostApi>(&mut self, host: &H, key: &str, event: &Value) {
@@ -475,8 +249,7 @@ impl OutlinePlugin {
             return;
         };
 
-        // 1. Merge any changed form fields from `event.fields` and `event.target` + `event.value`
-        // so intermediate `change` events never lose unsaved typing in other fields.
+        // 1. Merge changed form fields from `event.fields` and `event.target` + `event.value`.
         if let Some(fields) = event["fields"].as_object() {
             merge_fields_into_draft(&mut draft, fields);
         }
@@ -488,7 +261,7 @@ impl OutlinePlugin {
             merge_fields_into_draft(&mut draft, &single);
         }
 
-        // 2. Handle button actions.
+        // 2. Handle button actions vs field changes.
         match target {
             "btn-forget-token" if event_type == "click" => {
                 draft.pending_token.clear();
@@ -503,107 +276,48 @@ impl OutlinePlugin {
                     }
                 }
             }
-            "btn-test-connection" if event_type == "click" => {
-                match normalize_base_url(&draft.config.base_url) {
-                    Ok(clean_url) => {
-                        draft.config.base_url = clean_url;
-                        let typed_tok = std::mem::take(&mut draft.pending_token);
-                        if !typed_tok.trim().is_empty()
-                            && let Err(err) = save_api_token(host, Some(&typed_tok))
-                        {
-                            draft.status_kind = "err".to_owned();
-                            draft.status_message = err.message;
-                            self.settings_views.insert(key.to_owned(), draft);
-                            return;
-                        }
-                        let token_override =
-                            (!typed_tok.trim().is_empty()).then_some(typed_tok.as_str());
-
-                        match self.run_test_and_load_collections(
-                            host,
-                            &draft.config,
-                            token_override,
-                        ) {
-                            Ok((auth, cols)) => {
-                                let count = cols.len().to_string();
-                                draft.config.cached_collections = cols;
-                                if draft.config.collection_id.is_empty()
-                                    && draft.config.cached_collections.len() == 1
-                                {
-                                    draft.config.collection_id =
-                                        draft.config.cached_collections[0].id.clone();
-                                    draft.config.collection_name =
-                                        draft.config.cached_collections[0].name.clone();
-                                }
-                                let _ = save_effective_config(
-                                    host,
-                                    draft.workspace.as_deref(),
-                                    &draft.config,
-                                );
-                                draft.status_kind = "ok".to_owned();
-                                draft.status_message = locale::t_with(
-                                    &lang,
-                                    "settings.connected_as",
-                                    &[
-                                        ("team", &auth.team_name),
-                                        ("user", &auth.user_name),
-                                        ("count", &count),
-                                    ],
-                                );
-                            }
-                            Err(err) => {
-                                draft.status_kind = "err".to_owned();
-                                draft.status_message = err.message;
-                            }
-                        }
-                    }
+            "btn-connect" if event_type == "click" => {
+                // Save URL & config first so a failing token or network call never loses typed settings.
+                let typed_token = match Self::persist_draft(host, &mut draft) {
+                    Ok(tok) => tok,
                     Err(err) => {
                         draft.status_kind = "err".to_owned();
                         draft.status_message = err.message;
+                        self.settings_views.insert(key.to_owned(), draft);
+                        return;
                     }
-                }
-            }
-            "btn-load-collections" if event_type == "click" => {
-                match normalize_base_url(&draft.config.base_url) {
-                    Ok(clean_url) => {
-                        draft.config.base_url = clean_url;
-                        let typed_tok = std::mem::take(&mut draft.pending_token);
-                        if !typed_tok.trim().is_empty() {
-                            let _ = save_api_token(host, Some(&typed_tok));
-                        }
-                        let token_override =
-                            (!typed_tok.trim().is_empty()).then_some(typed_tok.as_str());
+                };
 
-                        match self
-                            .client_for(host, &draft.config, token_override)
-                            .and_then(|c| c.list_collections())
+                match self.run_connect_and_load_collections(
+                    host,
+                    &draft.config,
+                    typed_token.as_deref(),
+                ) {
+                    Ok((auth, cols)) => {
+                        let count = cols.len().to_string();
+                        draft.config.cached_collections = cols;
+                        if draft.config.collection_id.is_empty()
+                            && draft.config.cached_collections.len() == 1
                         {
-                            Ok(cols) => {
-                                draft.config.cached_collections = cols
-                                    .into_iter()
-                                    .map(|c| CachedCollection {
-                                        id: c.id,
-                                        name: c.name,
-                                    })
-                                    .collect();
-                                let count = draft.config.cached_collections.len().to_string();
-                                let _ = save_effective_config(
-                                    host,
-                                    draft.workspace.as_deref(),
-                                    &draft.config,
-                                );
-                                draft.status_kind = "ok".to_owned();
-                                draft.status_message = locale::t_with(
-                                    &lang,
-                                    "settings.collections_loaded",
-                                    &[("count", &count)],
-                                );
-                            }
-                            Err(err) => {
-                                draft.status_kind = "err".to_owned();
-                                draft.status_message = err.message;
-                            }
+                            draft.config.collection_id =
+                                draft.config.cached_collections[0].id.clone();
+                            draft.config.collection_name =
+                                draft.config.cached_collections[0].name.clone();
                         }
+                        if let Ok(saved) = save_config(host, &draft.config) {
+                            draft.saved_base_url = saved.base_url.clone();
+                            draft.config = saved;
+                        }
+                        draft.status_kind = "ok".to_owned();
+                        draft.status_message = locale::t_with(
+                            &lang,
+                            "settings.connected_as",
+                            &[
+                                ("team", &auth.team_name),
+                                ("user", &auth.user_name),
+                                ("count", &count),
+                            ],
+                        );
                     }
                     Err(err) => {
                         draft.status_kind = "err".to_owned();
@@ -612,18 +326,8 @@ impl OutlinePlugin {
                 }
             }
             "btn-save-settings" if event_type == "click" => {
-                let typed_tok = std::mem::take(&mut draft.pending_token);
-                if !typed_tok.trim().is_empty()
-                    && let Err(err) = save_api_token(host, Some(&typed_tok))
-                {
-                    draft.status_kind = "err".to_owned();
-                    draft.status_message = err.message;
-                    self.settings_views.insert(key.to_owned(), draft);
-                    return;
-                }
-                match save_effective_config(host, draft.workspace.as_deref(), &draft.config) {
-                    Ok(saved) => {
-                        draft.config = saved;
+                match Self::persist_draft(host, &mut draft) {
+                    Ok(_) => {
                         draft.status_kind = "ok".to_owned();
                         draft.status_message = locale::t(&lang, "settings.saved_ok");
                     }
@@ -633,12 +337,52 @@ impl OutlinePlugin {
                     }
                 }
             }
+            "btn-sync-now" if event_type == "click" => {
+                let res = (|| -> Result<String, Error> {
+                    let typed_token = Self::persist_draft(host, &mut draft)?;
+                    if draft.config.collection_id.trim().is_empty() {
+                        return Err(Error::invalid(locale::t(&lang, "error.missing_collection")));
+                    }
+                    let ws = draft
+                        .workspace
+                        .clone()
+                        .or_else(|| self.resolve_workspace(host, &Value::Null))
+                        .ok_or_else(|| {
+                            Error::invalid(locale::t(&lang, "error.missing_workspace"))
+                        })?;
+                    let client = self.client_for(host, &draft.config, typed_token.as_deref())?;
+                    let summary = synchronize_workspace(host, &client, &ws, &draft.config)?;
+                    let msg = self.format_sync_summary(&summary);
+                    self.notify_best_effort(host, &msg);
+                    Ok(msg)
+                })();
+                match res {
+                    Ok(msg) => {
+                        draft.status_kind = "ok".to_owned();
+                        draft.status_message = msg;
+                    }
+                    Err(err) => {
+                        draft.status_kind = "err".to_owned();
+                        draft.status_message = err.message;
+                    }
+                }
+            }
+            _ if event_type == "change" => {
+                // Auto-save valid edits immediately so closing Settings never loses URL/settings.
+                if let Err(err) = Self::persist_draft(host, &mut draft) {
+                    draft.status_kind = "err".to_owned();
+                    draft.status_message = err.message;
+                } else {
+                    draft.status_kind.clear();
+                    draft.status_message.clear();
+                }
+            }
             _ => {}
         }
         self.settings_views.insert(key.to_owned(), draft);
     }
 
-    fn run_test_and_load_collections<H: HostApi>(
+    fn run_connect_and_load_collections<H: HostApi>(
         &self,
         host: &H,
         cfg: &OutlineConfig,
@@ -659,11 +403,7 @@ impl OutlinePlugin {
 
     fn render_settings_view<H: HostApi>(&self, host: &H, key: &str) -> Result<Value, Error> {
         let draft = self.settings_views.get(key).cloned().unwrap_or_default();
-        let has_token =
-            !draft.pending_token.trim().is_empty() || load_api_token(host).ok().flatten().is_some();
-        let origin = draft.config.origin();
-        let origin_hint =
-            locale::t_with(self.lang(), "settings.origin_hint", &[("origin", &origin)]);
+        let has_token = load_api_token(host).ok().flatten().is_some();
 
         ViewAnswer::new(
             "settings",
@@ -675,183 +415,8 @@ impl OutlinePlugin {
                 "target_folder": draft.config.target_folder,
                 "sync_mode": draft.config.sync_mode.as_str(),
                 "auto_sync": draft.config.auto_sync,
-                "publish_on_create": draft.config.publish_on_create,
-                "origin_hint": origin_hint,
                 "status_message": draft.status_message,
                 "status_kind": draft.status_kind,
-            }),
-        )
-        .to_value()
-    }
-
-    fn apply_panel_event<H: HostApi>(&mut self, host: &H, key: &str, event: &Value) {
-        let lang = self.lang().to_owned();
-        let target = event["target"].as_str().unwrap_or_default();
-        let event_type = event["type"].as_str().unwrap_or_default();
-        if event_type != "click" {
-            return;
-        }
-
-        let ws_opt = self
-            .panel_views
-            .get(key)
-            .and_then(|p| p.workspace.clone())
-            .or_else(|| self.resolve_workspace(host, &Value::Null));
-
-        match target {
-            "panel-sync-now" => {
-                let res = (|| -> Result<String, Error> {
-                    let ws = ws_opt.ok_or_else(|| Error::invalid("No active workspace"))?;
-                    let cfg = load_effective_config(host, Some(&ws))?;
-                    if cfg.collection_id.trim().is_empty() {
-                        return Err(Error::invalid(locale::t(&lang, "error.missing_collection")));
-                    }
-                    let client = self.client_for(host, &cfg, None)?;
-                    let summary = synchronize_workspace(host, &client, &ws, &cfg)?;
-                    let msg = self.format_sync_summary(&summary);
-                    self.notify_best_effort(host, &msg);
-                    Ok(msg)
-                })();
-                if let Some(panel) = self.panel_views.get_mut(key) {
-                    match res {
-                        Ok(msg) => {
-                            panel.status_kind = "ok".to_owned();
-                            panel.status_message = msg;
-                        }
-                        Err(err) => {
-                            panel.status_kind = "err".to_owned();
-                            panel.status_message = err.message;
-                        }
-                    }
-                }
-            }
-            "panel-test" => {
-                let res = (|| -> Result<String, Error> {
-                    let cfg = load_effective_config(host, ws_opt.as_deref())?;
-                    let (auth, cols) = self.run_test_and_load_collections(host, &cfg, None)?;
-                    Ok(locale::t_with(
-                        &lang,
-                        "settings.connected_as",
-                        &[
-                            ("team", &auth.team_name),
-                            ("user", &auth.user_name),
-                            ("count", &cols.len().to_string()),
-                        ],
-                    ))
-                })();
-                if let Some(panel) = self.panel_views.get_mut(key) {
-                    match res {
-                        Ok(msg) => {
-                            panel.status_kind = "ok".to_owned();
-                            panel.status_message = msg;
-                        }
-                        Err(err) => {
-                            panel.status_kind = "err".to_owned();
-                            panel.status_message = err.message;
-                        }
-                    }
-                }
-            }
-            "panel-reinclude" => {
-                if let Some(ws) = ws_opt {
-                    let res = reinclude_excluded_notes(host, &ws);
-                    if let Some(panel) = self.panel_views.get_mut(key) {
-                        match res {
-                            Ok(()) => {
-                                panel.status_kind = "ok".to_owned();
-                                panel.status_message = locale::t(&lang, "settings.saved_ok");
-                            }
-                            Err(err) => {
-                                panel.status_kind = "err".to_owned();
-                                panel.status_message = err.message;
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn render_panel_view<H: HostApi>(&self, host: &H, key: &str) -> Result<Value, Error> {
-        let panel = self.panel_views.get(key).cloned().unwrap_or_default();
-        let ws = panel
-            .workspace
-            .clone()
-            .or_else(|| self.resolve_workspace(host, &Value::Null));
-        let cfg = load_effective_config(host, ws.as_deref()).unwrap_or_default();
-        let has_token = load_api_token(host).ok().flatten().is_some();
-        let configured = has_token && !cfg.collection_id.trim().is_empty();
-
-        let ws_state = match ws.as_deref() {
-            Some(w) => load_workspace_state(host, w).unwrap_or_default(),
-            None => Default::default(),
-        };
-
-        let local_docs: BTreeMap<String, _> = match ws.as_deref() {
-            Some(w) => host
-                .documents_list(Some(w))
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|d| is_markdown_kind(&d.kind))
-                .map(|d| (d.document.clone(), d))
-                .collect(),
-            None => BTreeMap::new(),
-        };
-
-        let dummy_client = OutlineClient::new(host, cfg.base_url.clone(), String::new());
-        let mut linked_docs: Vec<Value> = ws_state
-            .records_by_outline
-            .values()
-            .filter_map(|rec| {
-                let doc = local_docs.get(&rec.refmd_id)?;
-                let ext = dummy_client
-                    .external_doc_url(&rec.outline_url)
-                    .unwrap_or_default();
-                Some(json!({
-                    "refmd_id": rec.refmd_id,
-                    "title": doc.title,
-                    "path": if doc.path.is_empty() { doc.title.clone() } else { doc.path.clone() },
-                    "revision": rec.last_revision,
-                    "external_url": ext,
-                }))
-            })
-            .collect();
-        linked_docs.sort_by(|a, b| {
-            a["path"]
-                .as_str()
-                .unwrap_or_default()
-                .cmp(b["path"].as_str().unwrap_or_default())
-        });
-
-        let collection_label = if !cfg.collection_name.is_empty() {
-            cfg.collection_name.clone()
-        } else if !cfg.collection_id.is_empty() {
-            cfg.collection_id.clone()
-        } else {
-            "—".to_owned()
-        };
-
-        let mode_key = match cfg.sync_mode {
-            SyncMode::Bidirectional => "settings.mode_bidirectional",
-            SyncMode::PullOnly => "settings.mode_pull_only",
-            SyncMode::PushOnly => "settings.mode_push_only",
-        };
-
-        ViewAnswer::new(
-            "panel",
-            json!({
-                "configured": configured,
-                "base_url": cfg.base_url,
-                "collection_label": collection_label,
-                "target_folder": cfg.target_folder,
-                "mode_label": locale::t(self.lang(), mode_key),
-                "tracked_count": linked_docs.len(),
-                "excluded_count": ws_state.excluded_refmd_ids.len() + ws_state.excluded_outline_ids.len(),
-                "last_sync_ms": ws_state.last_sync_ms,
-                "linked_docs": linked_docs,
-                "status_message": panel.status_message,
-                "status_kind": panel.status_kind,
             }),
         )
         .to_value()
@@ -862,7 +427,6 @@ impl OutlinePlugin {
             return Ok(Value::Null);
         };
 
-        // Discover all accessible workspaces from documents and folders.
         let mut workspaces = std::collections::BTreeSet::new();
         if let Ok(docs) = host.documents_list(None) {
             for d in docs {
@@ -883,7 +447,7 @@ impl OutlinePlugin {
         }
 
         for ws in workspaces {
-            let Ok(cfg) = load_effective_config(host, Some(&ws)) else {
+            let Ok(cfg) = load_config(host, Some(&ws)) else {
                 continue;
             };
             if !cfg.auto_sync || cfg.collection_id.trim().is_empty() {
@@ -931,9 +495,9 @@ fn merge_fields_into_draft(draft: &mut SettingsDraft, fields: &serde_json::Map<S
         draft.config.base_url = url.trim().to_owned();
     }
     if let Some(tok) = fields.get("field-api-token").and_then(Value::as_str)
-        && !tok.trim().is_empty()
+        && let Some(clean) = sanitize_api_token(tok)
     {
-        draft.pending_token = tok.trim().to_owned();
+        draft.pending_token = clean;
     }
     if let Some(col_sel) = fields
         .get("field-collection-select")
@@ -947,12 +511,12 @@ fn merge_fields_into_draft(draft: &mut SettingsDraft, fields: &serde_json::Map<S
             .find(|c| c.id == draft.config.collection_id)
         {
             draft.config.collection_name = found.name.clone();
+        } else {
+            draft.config.collection_name.clear();
         }
-    }
-    if let Some(col_manual) = fields.get("field-collection-id").and_then(Value::as_str)
-        && !fields.contains_key("field-collection-select")
-    {
+    } else if let Some(col_manual) = fields.get("field-collection-id").and_then(Value::as_str) {
         draft.config.collection_id = col_manual.trim().to_owned();
+        draft.config.collection_name.clear();
     }
     if let Some(folder) = fields.get("field-target-folder").and_then(Value::as_str) {
         draft.config.target_folder = normalize_folder_path(folder);
@@ -962,12 +526,6 @@ fn merge_fields_into_draft(draft: &mut SettingsDraft, fields: &serde_json::Map<S
     }
     if let Some(auto) = fields.get("field-auto-sync").and_then(Value::as_bool) {
         draft.config.auto_sync = auto;
-    }
-    if let Some(pub_new) = fields
-        .get("field-publish-on-create")
-        .and_then(Value::as_bool)
-    {
-        draft.config.publish_on_create = pub_new;
     }
 }
 
@@ -979,7 +537,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use refmd_plugin_sdk::host::{
         CreateDocument, CreatedDocument, CreatedFolder, DataPlace, Document, DocumentSummary,
-        EditDocument, FetchRequest, FetchResponse, FolderSummary, OpenTarget,
+        EditDocument, FetchRequest, FetchResponse, FolderSummary,
     };
 
     use super::*;
@@ -1013,9 +571,10 @@ mod tests {
         workspace_data: BTreeMap<String, Value>,
         doc_data: BTreeMap<String, Value>,
         credentials: BTreeMap<String, String>,
+        deny_credentials: bool,
+        deny_network: bool,
         settings: Value,
         notifications: Vec<(String, String)>,
-        opened: Vec<OpenTarget>,
         remote_collections: Vec<(String, String)>,
         remote_docs: BTreeMap<String, MockRemoteDoc>,
     }
@@ -1060,17 +619,6 @@ mod tests {
                     url: format!("/doc/{id}"),
                 },
             );
-        }
-
-        fn folder_path(&self, folder_id: Option<&str>) -> String {
-            let Some(fid) = folder_id else {
-                return String::new();
-            };
-            let st = self.state.borrow();
-            st.folders
-                .get(fid)
-                .map(|f| f.path.clone())
-                .unwrap_or_default()
         }
     }
 
@@ -1249,11 +797,18 @@ mod tests {
         }
 
         fn credential_get(&self, name: &str) -> Result<Option<String>, Error> {
-            Ok(self.state.borrow().credentials.get(name).cloned())
+            let st = self.state.borrow();
+            if st.deny_credentials {
+                return Err(Error::new("denied", "credentials is not granted"));
+            }
+            Ok(st.credentials.get(name).cloned())
         }
 
         fn credential_set(&self, name: &str, value: Option<&str>) -> Result<(), Error> {
             let mut st = self.state.borrow_mut();
+            if st.deny_credentials {
+                return Err(Error::new("denied", "credentials is not granted"));
+            }
             match value {
                 Some(v) => {
                     st.credentials.insert(name.to_owned(), v.to_owned());
@@ -1266,6 +821,9 @@ mod tests {
         }
 
         fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, Error> {
+            if self.state.borrow().deny_network {
+                return Err(Error::new("denied", "network:user denied"));
+            }
             let auth = request
                 .headers
                 .get("Authorization")
@@ -1287,7 +845,6 @@ mod tests {
                 .map(|b| STANDARD.decode(b).unwrap())
                 .unwrap_or_default();
             let payload: Value = serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
-
             let endpoint = request.url.rsplit("/api/").next().unwrap_or_default();
 
             let mut st = self.state.borrow_mut();
@@ -1320,17 +877,6 @@ mod tests {
                         .collect();
                     json!({ "data": docs })
                 }
-                "documents.info" => {
-                    let id = payload["id"].as_str().unwrap_or_default();
-                    let Some(doc) = st.remote_docs.get(id) else {
-                        return Ok(FetchResponse {
-                            status: 404,
-                            headers: json!({}),
-                            body: Some(STANDARD.encode(r#"{"ok":false,"message":"Not found"}"#)),
-                        });
-                    };
-                    json!({ "data": remote_to_json(doc) })
-                }
                 "documents.create" => {
                     st.next_id += 1;
                     let id = format!("out-{}", st.next_id);
@@ -1362,24 +908,6 @@ mod tests {
                     doc.revision += 1;
                     json!({ "data": remote_to_json(doc) })
                 }
-                "documents.search" => {
-                    let q = payload["query"].as_str().unwrap_or_default().to_lowercase();
-                    let hits: Vec<Value> = st
-                        .remote_docs
-                        .values()
-                        .filter(|d| {
-                            d.title.to_lowercase().contains(&q)
-                                || d.text.to_lowercase().contains(&q)
-                        })
-                        .map(|d| {
-                            json!({
-                                "context": format!("Matched <b>{}</b>", d.title),
-                                "document": remote_to_json(d),
-                            })
-                        })
-                        .collect();
-                    json!({ "data": hits })
-                }
                 other => panic!("unexpected endpoint: {other}"),
             };
 
@@ -1395,11 +923,6 @@ mod tests {
                 .borrow_mut()
                 .notifications
                 .push((title.to_owned(), body.to_owned()));
-            Ok(())
-        }
-
-        fn workspace_open(&self, target: &OpenTarget) -> Result<(), Error> {
-            self.state.borrow_mut().opened.push(target.clone());
             Ok(())
         }
 
@@ -1458,7 +981,8 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Open settings view, test connection with typed URL + token, select collection, and save.
+        // 1. Open settings view, connect with typed URL + token (with accidental "Bearer " prefix),
+        // select collection, and save.
         let opened = plugin
             .handle_with_host(
                 &host,
@@ -1469,7 +993,7 @@ mod tests {
         assert_eq!(opened["template"], "settings");
         assert_eq!(opened["data"]["has_token"], false);
 
-        let after_test = plugin
+        let after_connect = plugin
             .handle_with_host(
                 &host,
                 "view.event",
@@ -1478,19 +1002,27 @@ mod tests {
                     "view": "settings",
                     "workspace": "ws1",
                     "event": {
-                        "target": "btn-test-connection",
+                        "target": "btn-connect",
                         "type": "click",
                         "fields": {
-                            "field-base-url": "https://app.getoutline.com/",
-                            "field-api-token": "ol_api_secret"
+                            "field-base-url": "https://wiki.example.com/api/",
+                            "field-api-token": "Bearer ol_api_secret"
                         }
                     }
                 }),
             )
             .unwrap();
-        assert_eq!(after_test["data"]["has_token"], true);
+        assert_eq!(after_connect["data"]["status_kind"], "ok");
+        assert_eq!(after_connect["data"]["has_token"], true);
         assert_eq!(
-            after_test["data"]["collections"].as_array().unwrap().len(),
+            after_connect["data"]["base_url"],
+            "https://wiki.example.com"
+        );
+        assert_eq!(
+            after_connect["data"]["collections"]
+                .as_array()
+                .unwrap()
+                .len(),
             2
         );
 
@@ -1563,7 +1095,6 @@ mod tests {
             )
             .unwrap();
 
-        // Verify clean 3-way merge propagated to BOTH RefMD and Outline, and Runbook pushed to Outline!
         let merged_expected = "# System\n\nPart 1: Edited in RefMD\n\nPart 2: Edited in Outline\n";
         assert_eq!(
             host.document_get(&arch_doc.document).unwrap().text,
@@ -1613,96 +1144,135 @@ mod tests {
     }
 
     #[test]
-    fn search_import_and_publish_to_collection_choices_work() {
+    fn url_persists_on_change_and_even_when_connect_fails_or_reopened_across_workspaces() {
         let host = MockHost::new();
-        host.credential_set(config::CREDENTIAL_KEY_DEFAULT, Some("ol_api_secret"))
-            .unwrap();
-        host.add_remote_doc(
-            "out-onboard",
-            "col-ops",
-            None,
-            "Onboarding Guide",
-            "Welcome aboard!",
-        );
-
-        // Create a standalone local note outside the sync folder and publish it via collection picker.
-        let standalone = host
-            .document_create(&CreateDocument {
-                workspace: "ws1".into(),
-                title: "Incident Postmortem".into(),
-                kind: None,
-                parent: None,
-                text: Some("Root cause analysis".into()),
-            })
-            .unwrap();
+        // Seed a stale legacy v0.1.0 workspace config in `ws-old` to prove it never overrides `settings.get`.
+        let stale_ws_state = config::WorkspaceSyncState {
+            config: Some(OutlineConfig {
+                base_url: "https://stale.example.com".into(),
+                ..OutlineConfig::default()
+            }),
+            ..Default::default()
+        };
+        config::save_workspace_state(&host, "ws-old", &stale_ws_state).unwrap();
 
         let mut plugin = OutlinePlugin::default();
-        let choice = plugin
+
+        // 1. Open settings WITHOUT a workspace (typical personal plugin Settings flow) and type a custom URL.
+        plugin
             .handle_with_host(
                 &host,
-                "command.run",
+                "view.open",
+                json!({ "instance": "s1", "view": "settings", "place": "settings" }),
+            )
+            .unwrap();
+
+        // Simulate `change` event on URL field -> must persist immediately without clicking Save.
+        plugin
+            .handle_with_host(
+                &host,
+                "view.event",
                 json!({
-                    "command": "publish-to-collection",
-                    "workspace": "ws1",
-                    "document": standalone.document,
+                    "instance": "s1",
+                    "view": "settings",
+                    "event": {
+                        "target": "field-base-url",
+                        "type": "change",
+                        "value": "https://memo.example.org/",
+                        "fields": { "field-base-url": "https://memo.example.org/" }
+                    }
                 }),
             )
             .unwrap();
-        let choice_id = choice["choice"]["id"].as_str().unwrap().to_owned();
-        assert_eq!(choice["choice"]["items"].as_array().unwrap().len(), 2);
 
+        // Close and reopen Settings in `ws-old` -> must still show `https://memo.example.org`, NOT stale ws config.
         plugin
+            .handle_with_host(&host, "view.close", json!({ "instance": "s1" }))
+            .unwrap();
+        let reopened = plugin
             .handle_with_host(
                 &host,
-                "choice.chosen",
-                json!({ "choice": choice_id, "item": "col-ops" }),
+                "view.open",
+                json!({ "instance": "s2", "view": "settings", "place": "settings", "workspace": "ws-old" }),
             )
             .unwrap();
-        assert!(
-            host.state
-                .borrow()
-                .remote_docs
-                .values()
-                .any(|d| d.title == "Incident Postmortem" && d.collection_id == "col-ops")
+        assert_eq!(reopened["data"]["base_url"], "https://memo.example.org");
+
+        // 2. Even when credentials/network are denied during Connect, a new URL typed into the form must persist!
+        host.state.borrow_mut().deny_credentials = true;
+        let failed_connect = plugin
+            .handle_with_host(
+                &host,
+                "view.event",
+                json!({
+                    "instance": "s2",
+                    "view": "settings",
+                    "event": {
+                        "target": "btn-connect",
+                        "type": "click",
+                        "fields": {
+                            "field-base-url": "https://outline.internal.test",
+                            "field-api-token": "ol_api_secret"
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(failed_connect["data"]["status_kind"], "err");
+        assert_eq!(failed_connect["data"]["has_token"], false);
+
+        plugin
+            .handle_with_host(&host, "view.close", json!({ "instance": "s2" }))
+            .unwrap();
+        let reopened_after_err = plugin
+            .handle_with_host(
+                &host,
+                "view.open",
+                json!({ "instance": "s3", "view": "settings", "place": "settings" }),
+            )
+            .unwrap();
+        assert_eq!(
+            reopened_after_err["data"]["base_url"],
+            "https://outline.internal.test"
         );
+    }
 
-        // Dynamic search & import choice flow.
-        let search_choice = plugin
-            .handle_with_host(
-                &host,
-                "command.run",
-                json!({ "command": "search-import", "workspace": "ws1" }),
-            )
-            .unwrap();
-        let search_id = search_choice["choice"]["id"].as_str().unwrap().to_owned();
+    #[test]
+    fn sync_now_button_inside_settings_runs_sync() {
+        let host = MockHost::new();
+        host.add_remote_doc("out-1", "col-eng", None, "Hello", "From Outline");
 
-        let queried = plugin
-            .handle_with_host(
-                &host,
-                "choice.query",
-                json!({ "choice": search_id, "query": "Onboarding" }),
-            )
-            .unwrap();
-        let items = queried["items"].as_array().unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0]["id"], "out-onboard");
-        assert_eq!(items[0]["detail"], "Matched Onboarding Guide");
-
+        let mut plugin = OutlinePlugin::default();
         plugin
             .handle_with_host(
                 &host,
-                "choice.chosen",
-                json!({ "choice": search_id, "item": "out-onboard" }),
+                "view.open",
+                json!({ "instance": "s1", "view": "settings", "place": "settings", "workspace": "ws1" }),
             )
             .unwrap();
 
-        let opened = &host.state.borrow().opened;
-        assert_eq!(opened.len(), 1);
-        let imported_doc_id = opened[0].document.as_deref().unwrap().to_owned();
-        let imported_doc = host.document_get(&imported_doc_id).unwrap();
-        assert_eq!(imported_doc.title, "Onboarding Guide");
-        assert_eq!(imported_doc.text, "Welcome aboard!");
-        let parent_id = host.state.borrow().docs[&imported_doc_id].parent.clone();
-        assert_eq!(host.folder_path(parent_id.as_deref()), "Outline");
+        let synced = plugin
+            .handle_with_host(
+                &host,
+                "view.event",
+                json!({
+                    "instance": "s1",
+                    "view": "settings",
+                    "workspace": "ws1",
+                    "event": {
+                        "target": "btn-sync-now",
+                        "type": "click",
+                        "fields": {
+                            "field-base-url": "https://wiki.example.com",
+                            "field-api-token": "ol_api_secret",
+                            "field-collection-id": "col-eng",
+                            "field-target-folder": "Outline"
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(synced["data"]["status_kind"], "ok");
+        assert_eq!(host.documents_list(Some("ws1")).unwrap().len(), 1);
     }
 }

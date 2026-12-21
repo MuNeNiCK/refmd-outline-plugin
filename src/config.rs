@@ -63,15 +63,14 @@ fn default_true() -> bool {
     true
 }
 
-/// Cached collection item for settings dropdowns.
+/// Cached collection item for the settings dropdown.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedCollection {
     pub id: String,
     pub name: String,
 }
 
-/// Configuration persisted in device settings (and optionally mirrored into
-/// workspace plugin data when configured inside a workspace).
+/// Configuration persisted in plugin settings (`settings.get` / `settings.set`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutlineConfig {
     #[serde(default = "default_base_url")]
@@ -86,8 +85,6 @@ pub struct OutlineConfig {
     pub sync_mode: SyncMode,
     #[serde(default = "default_true")]
     pub auto_sync: bool,
-    #[serde(default = "default_true")]
-    pub publish_on_create: bool,
     #[serde(default)]
     pub cached_collections: Vec<CachedCollection>,
 }
@@ -101,7 +98,6 @@ impl Default for OutlineConfig {
             target_folder: default_target_folder(),
             sync_mode: SyncMode::Bidirectional,
             auto_sync: true,
-            publish_on_create: true,
             cached_collections: Vec::new(),
         }
     }
@@ -124,10 +120,6 @@ impl OutlineConfig {
             self.collection_name.clear();
         }
         Ok(self)
-    }
-
-    pub fn origin(&self) -> String {
-        extract_origin(&self.base_url)
     }
 }
 
@@ -177,6 +169,23 @@ pub fn normalize_folder_path(path: &str) -> String {
         .filter(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Trims whitespace and strips an accidental leading `Bearer ` prefix from an
+/// Outline API key.
+pub fn sanitize_api_token(raw: &str) -> Option<String> {
+    let mut token = raw.trim();
+    if token.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    if token.len() >= 7 && token[..7].eq_ignore_ascii_case("bearer ") {
+        token = token[7..].trim();
+    }
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_owned())
+    }
 }
 
 /// Link record for one synchronized pair `(RefMD document, Outline document)`.
@@ -231,74 +240,48 @@ pub struct DocumentLinkMeta {
 /// Persistent sync state stored in `DataPlace::Workspace(workspace_id)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSyncState {
+    /// Legacy v0.1.0 workspace config mirror (read-only fallback if plugin
+    /// settings have not been saved yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<OutlineConfig>,
     /// Keyed by Outline document UUID (`outline_id`).
     #[serde(default)]
     pub records_by_outline: BTreeMap<String, SyncedDocRecord>,
-    /// RefMD document IDs excluded after remote deletion or explicit unlink.
+    /// RefMD document IDs excluded after remote deletion.
     #[serde(default)]
     pub excluded_refmd_ids: BTreeSet<String>,
-    /// Outline document IDs excluded after explicit unlink so auto-sync doesn't re-import them.
+    /// Outline document IDs excluded after local deletion so auto-sync doesn't re-import them.
     #[serde(default)]
     pub excluded_outline_ids: BTreeSet<String>,
     #[serde(default)]
     pub last_sync_ms: u64,
 }
 
-impl WorkspaceSyncState {
-    pub fn find_by_refmd_id(&self, refmd_id: &str) -> Option<&SyncedDocRecord> {
-        self.records_by_outline
-            .values()
-            .find(|rec| rec.refmd_id == refmd_id)
-    }
-
-    pub fn remove_by_refmd_id(&mut self, refmd_id: &str) -> Option<SyncedDocRecord> {
-        let key = self
-            .records_by_outline
-            .iter()
-            .find(|(_, rec)| rec.refmd_id == refmd_id)
-            .map(|(k, _)| k.clone())?;
-        self.records_by_outline.remove(&key)
-    }
-}
-
-pub fn load_effective_config<H: HostApi>(
+/// Loads plugin configuration from `settings.get` (the single source of truth).
+/// Falls back once to legacy v0.1.0 workspace data only when no plugin settings
+/// have been persisted yet.
+pub fn load_config<H: HostApi>(
     host: &H,
-    workspace: Option<&str>,
+    legacy_workspace: Option<&str>,
 ) -> Result<OutlineConfig, Error> {
-    let device_cfg = settings_get::<H, OutlineConfig>(host)?.unwrap_or_default();
-    if let Some(ws) = workspace
+    if let Some(cfg) = settings_get::<H, OutlineConfig>(host)? {
+        return cfg.normalized();
+    }
+    if let Some(ws) = legacy_workspace
         && !ws.is_empty()
         && let Ok(Some(ws_state)) =
             data_get::<H, WorkspaceSyncState>(host, &DataPlace::Workspace(ws.to_owned()))
-        && let Some(mut ws_cfg) = ws_state.config
+        && let Some(legacy_cfg) = ws_state.config
     {
-        if ws_cfg.cached_collections.is_empty() && !device_cfg.cached_collections.is_empty() {
-            ws_cfg.cached_collections = device_cfg.cached_collections;
-        }
-        return ws_cfg.normalized();
+        return legacy_cfg.normalized();
     }
-    device_cfg.normalized()
+    OutlineConfig::default().normalized()
 }
 
-pub fn save_effective_config<H: HostApi>(
-    host: &H,
-    workspace: Option<&str>,
-    config: &OutlineConfig,
-) -> Result<OutlineConfig, Error> {
+/// Normalizes and persists plugin configuration into `settings.set`.
+pub fn save_config<H: HostApi>(host: &H, config: &OutlineConfig) -> Result<OutlineConfig, Error> {
     let clean = config.clone().normalized()?;
     settings_set(host, &clean)?;
-    if let Some(ws) = workspace
-        && !ws.is_empty()
-    {
-        let place = DataPlace::Workspace(ws.to_owned());
-        if let Ok(existing) = data_get::<H, WorkspaceSyncState>(host, &place) {
-            let mut state = existing.unwrap_or_default();
-            state.config = Some(clean.clone());
-            let _ = data_set(host, &place, &state);
-        }
-    }
     Ok(clean)
 }
 
@@ -323,13 +306,12 @@ pub fn save_workspace_state<H: HostApi>(
 pub fn load_api_token<H: HostApi>(host: &H) -> Result<Option<String>, Error> {
     Ok(host
         .credential_get(CREDENTIAL_KEY_DEFAULT)?
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty()))
+        .and_then(|s| sanitize_api_token(&s)))
 }
 
 pub fn save_api_token<H: HostApi>(host: &H, token: Option<&str>) -> Result<(), Error> {
-    let cleaned = token.map(str::trim).filter(|s| !s.is_empty());
-    host.credential_set(CREDENTIAL_KEY_DEFAULT, cleaned)
+    let cleaned = token.and_then(sanitize_api_token);
+    host.credential_set(CREDENTIAL_KEY_DEFAULT, cleaned.as_deref())
 }
 
 #[cfg(test)]
@@ -361,5 +343,23 @@ mod tests {
             "Outline/Team Docs"
         );
         assert_eq!(normalize_folder_path("/"), "");
+    }
+
+    #[test]
+    fn sanitizes_api_tokens() {
+        assert_eq!(
+            sanitize_api_token("  ol_api_12345  ").as_deref(),
+            Some("ol_api_12345")
+        );
+        assert_eq!(
+            sanitize_api_token("Bearer ol_api_12345").as_deref(),
+            Some("ol_api_12345")
+        );
+        assert_eq!(
+            sanitize_api_token("  bearer   ol_api_12345 ").as_deref(),
+            Some("ol_api_12345")
+        );
+        assert_eq!(sanitize_api_token("   "), None);
+        assert_eq!(sanitize_api_token("Bearer   "), None);
     }
 }

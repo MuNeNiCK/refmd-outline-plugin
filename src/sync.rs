@@ -1,17 +1,16 @@
-//! Synchronization engine between RefMD workspaces and Outline Wiki collections,
-//! plus single-note publish, pull, search-import, and unlink operations.
+//! Synchronization engine between RefMD workspaces and Outline Wiki collections.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use refmd_plugin_sdk::Error;
-use refmd_plugin_sdk::host::{CreateDocument, DataPlace, DocumentSummary, OpenTarget};
+use refmd_plugin_sdk::host::{CreateDocument, DataPlace, DocumentSummary};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
     DocumentLinkMeta, OutlineConfig, SyncMode, SyncedDocRecord, WorkspaceSyncState,
     load_workspace_state, normalize_folder_path, save_workspace_state,
 };
-use crate::host_bridge::{HostApi, data_get, data_set, save_text_if_changed};
+use crate::host_bridge::{HostApi, data_set, save_text_if_changed};
 use crate::merge::{content_hash, merge_three_way, normalize_newlines};
 use crate::outline::{CreateOutlineDoc, OutlineClient, OutlineDocument, UpdateOutlineDoc};
 
@@ -54,7 +53,6 @@ impl FolderIndex {
         let mut by_path = BTreeMap::new();
         let mut by_id = BTreeMap::new();
 
-        // Build full paths using `path` when provided by host, or parent chain fallback.
         let raw_by_id: BTreeMap<String, _> =
             folders.iter().map(|f| (f.folder.clone(), f)).collect();
 
@@ -272,7 +270,6 @@ pub fn synchronize_workspace<H: HostApi>(
             continue;
         };
         if rec.collection_id != collection_id && !rec.collection_id.is_empty() {
-            // Belongs to another collection (e.g., single-note publish); leave untouched.
             continue;
         }
         let has_local = local_by_id.contains_key(&rec.refmd_id);
@@ -322,11 +319,8 @@ pub fn synchronize_workspace<H: HostApi>(
             || remote.parent_document_id != rec.parent_outline_id;
 
         match (local_changed, remote_changed, config.sync_mode) {
-            (false, false, _) => {
-                // Neither changed; refresh revision metadata if needed.
-            }
+            (false, false, _) => {}
             (false, true, mode) if mode.allows_pull() => {
-                // Only Outline changed -> update RefMD text, title, and folder placement.
                 let desired_title = sanitize_title_segment(&remote.title);
                 if local_doc.title != desired_title {
                     host.document_rename(&rec.refmd_id, &desired_title)?;
@@ -348,7 +342,6 @@ pub fn synchronize_workspace<H: HostApi>(
                 summary.pulled += 1;
             }
             (true, false, mode) if mode.allows_push() => {
-                // Only RefMD changed -> push update to Outline.
                 let updated = client.update_document(&UpdateOutlineDoc {
                     id: &remote.id,
                     title: &local_doc.title,
@@ -362,7 +355,6 @@ pub fn synchronize_workspace<H: HostApi>(
                 summary.pushed += 1;
             }
             (true, true, SyncMode::Bidirectional) => {
-                // Concurrent edits on both sides -> 3-way merge!
                 let base = rec.base_text.as_deref().unwrap_or("");
                 let merged = merge_three_way(base, &local_norm, &remote_norm);
                 let chosen_title = if remote.title != rec.base_title {
@@ -377,9 +369,6 @@ pub fn synchronize_workspace<H: HostApi>(
                 save_text_if_changed(host, &rec.refmd_id, &merged.text)?;
 
                 if merged.has_conflicts {
-                    // Never push unresolved conflict markers to the shared Outline wiki!
-                    // Advance base to remote so once the user edits out the markers in RefMD,
-                    // the next sync cleanly pushes the resolved text.
                     let (new_rec, meta) =
                         build_record_and_meta(&rec.refmd_id, remote, &chosen_title, &remote_norm);
                     write_doc_meta(host, &rec.refmd_id, &meta);
@@ -472,7 +461,6 @@ pub fn synchronize_workspace<H: HostApi>(
             let clean_title = sanitize_title_segment(&remote.title);
             let remote_norm = normalize_newlines(&remote.text);
 
-            // Check if a local unlinked document already exists at the exact same `(folder, title)`.
             if let Some(existing_local_id) =
                 unlinked_local_by_path.remove(&(desired_folder.clone(), clean_title.clone()))
             {
@@ -526,8 +514,6 @@ pub fn synchronize_workspace<H: HostApi>(
 
     // 5. Push new local Markdown documents inside `target_folder` to Outline.
     if config.sync_mode.allows_push() {
-        // Build lookup from relative note path inside `target_folder` -> `outline_id`
-        // so nested subfolders map to parent Outline documents!
         let mut path_to_outline_id: BTreeMap<String, String> = BTreeMap::new();
         for rec in state.records_by_outline.values() {
             if let Some(doc_sum) = local_by_id.get(&rec.refmd_id) {
@@ -559,8 +545,6 @@ pub fn synchronize_workspace<H: HostApi>(
             let doc_folder = folders.folder_path_of_doc(local_sum);
             let rel_dir = relative_subfolder(&doc_folder, &target_folder);
 
-            // Ensure any intermediate subfolder without a corresponding parent Outline document
-            // gets an Outline parent document + linked RefMD index note so hierarchy is preserved.
             let parent_outline_id = if rel_dir.is_empty() {
                 None
             } else {
@@ -571,7 +555,6 @@ pub fn synchronize_workspace<H: HostApi>(
                     collection_id,
                     &target_folder,
                     rel_dir,
-                    config.publish_on_create,
                     &mut folders,
                     &mut path_to_outline_id,
                     &mut state,
@@ -586,7 +569,7 @@ pub fn synchronize_workspace<H: HostApi>(
                 text: &norm_text,
                 collection_id,
                 parent_document_id: parent_outline_id.as_deref(),
-                publish: config.publish_on_create,
+                publish: true,
             })?;
 
             let title_seg = sanitize_title_segment(&full.title);
@@ -625,7 +608,6 @@ fn ensure_outline_parent_chain<H: HostApi>(
     collection_id: &str,
     target_folder: &str,
     rel_dir: &str,
-    publish: bool,
     folders: &mut FolderIndex,
     path_to_outline_id: &mut BTreeMap<String, String>,
     state: &mut WorkspaceSyncState,
@@ -655,7 +637,7 @@ fn ensure_outline_parent_chain<H: HostApi>(
             text: "",
             collection_id,
             parent_document_id: parent_oid.as_deref(),
-            publish,
+            publish: true,
         })?;
 
         let local_parent_folder = if target_folder.is_empty() {
@@ -686,237 +668,4 @@ fn ensure_outline_parent_chain<H: HostApi>(
     }
 
     parent_oid.ok_or_else(|| Error::failed("Failed to resolve parent Outline document"))
-}
-
-/// Result of publishing or updating a single active note.
-pub struct SinglePublishResult {
-    pub title: String,
-    pub created: bool,
-    pub outline_id: String,
-}
-
-/// Publishes a single RefMD document to Outline (or updates it if already linked).
-pub fn publish_single_document<H: HostApi>(
-    host: &H,
-    client: &OutlineClient<'_, H>,
-    document_id: &str,
-    collection_id_for_new: Option<&str>,
-    publish_on_create: bool,
-) -> Result<SinglePublishResult, Error> {
-    let doc = host.document_get(document_id)?;
-    if !is_markdown_kind(&doc.kind) {
-        return Err(Error::invalid(
-            "Only Markdown documents can be published to Outline",
-        ));
-    }
-    let norm_text = normalize_newlines(&doc.text);
-    let mut ws_state = load_workspace_state(host, &doc.workspace).unwrap_or_default();
-
-    // Check document-level link metadata or workspace sync state.
-    let existing_outline_id =
-        data_get::<H, DocumentLinkMeta>(host, &DataPlace::Document(document_id.to_owned()))?
-            .map(|m| m.outline_id)
-            .filter(|id| !id.is_empty())
-            .or_else(|| {
-                ws_state
-                    .find_by_refmd_id(document_id)
-                    .map(|r| r.outline_id.clone())
-            });
-
-    if let Some(outline_id) = existing_outline_id {
-        let updated = client.update_document(&UpdateOutlineDoc {
-            id: &outline_id,
-            title: &doc.title,
-            text: &norm_text,
-            publish: None,
-        })?;
-        let (rec, meta) = build_record_and_meta(document_id, &updated, &doc.title, &norm_text);
-        write_doc_meta(host, document_id, &meta);
-        ws_state.excluded_refmd_ids.remove(document_id);
-        ws_state.excluded_outline_ids.remove(&updated.id);
-        ws_state.records_by_outline.insert(updated.id.clone(), rec);
-        let _ = save_workspace_state(host, &doc.workspace, &ws_state);
-        return Ok(SinglePublishResult {
-            title: doc.title,
-            created: false,
-            outline_id: updated.id,
-        });
-    }
-
-    let cid = collection_id_for_new
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::invalid("No Outline collection selected"))?;
-
-    let created = client.create_document(&CreateOutlineDoc {
-        title: &doc.title,
-        text: &norm_text,
-        collection_id: cid,
-        parent_document_id: None,
-        publish: publish_on_create,
-    })?;
-    let (rec, meta) = build_record_and_meta(document_id, &created, &doc.title, &norm_text);
-    write_doc_meta(host, document_id, &meta);
-    ws_state.excluded_refmd_ids.remove(document_id);
-    ws_state.excluded_outline_ids.remove(&created.id);
-    ws_state.records_by_outline.insert(created.id.clone(), rec);
-    let _ = save_workspace_state(host, &doc.workspace, &ws_state);
-
-    Ok(SinglePublishResult {
-        title: doc.title,
-        created: true,
-        outline_id: created.id,
-    })
-}
-
-/// Pulls the latest version of a linked Outline document into `document_id`.
-pub fn pull_single_document<H: HostApi>(
-    host: &H,
-    client: &OutlineClient<'_, H>,
-    document_id: &str,
-) -> Result<(String, bool), Error> {
-    let doc = host.document_get(document_id)?;
-    let mut ws_state = load_workspace_state(host, &doc.workspace).unwrap_or_default();
-    let doc_meta =
-        data_get::<H, DocumentLinkMeta>(host, &DataPlace::Document(document_id.to_owned()))?;
-
-    let (outline_id, base_text_opt, base_hash) =
-        if let Some(rec) = ws_state.find_by_refmd_id(document_id) {
-            (
-                rec.outline_id.clone(),
-                rec.base_text.clone(),
-                rec.base_hash.clone(),
-            )
-        } else if let Some(meta) = doc_meta {
-            (meta.outline_id, meta.base_text, meta.base_hash)
-        } else {
-            return Err(Error::new(
-                "not_found",
-                "This note is not linked to an Outline document",
-            ));
-        };
-
-    let remote = client.get_document(&outline_id)?;
-    let local_norm = normalize_newlines(&doc.text);
-    let remote_norm = normalize_newlines(&remote.text);
-    let local_hash = content_hash(&local_norm);
-
-    let (final_text, had_conflict) = if !base_hash.is_empty() && local_hash != base_hash {
-        let merged = merge_three_way(
-            base_text_opt.as_deref().unwrap_or(""),
-            &local_norm,
-            &remote_norm,
-        );
-        (merged.text, merged.has_conflicts)
-    } else {
-        (remote_norm.clone(), false)
-    };
-
-    let desired_title = sanitize_title_segment(&remote.title);
-    if doc.title != desired_title {
-        host.document_rename(document_id, &desired_title)?;
-    }
-    save_text_if_changed(host, document_id, &final_text)?;
-
-    let snapshot_basis = if had_conflict {
-        &remote_norm
-    } else {
-        &final_text
-    };
-    let (rec, meta) = build_record_and_meta(document_id, &remote, &desired_title, snapshot_basis);
-    write_doc_meta(host, document_id, &meta);
-    ws_state.records_by_outline.insert(remote.id.clone(), rec);
-    let _ = save_workspace_state(host, &doc.workspace, &ws_state);
-
-    Ok((desired_title, had_conflict))
-}
-
-/// Imports an Outline document by ID into `workspace` (or updates & opens it if
-/// already linked) and opens the document tab.
-pub fn import_and_open_outline_document<H: HostApi>(
-    host: &H,
-    client: &OutlineClient<'_, H>,
-    workspace: &str,
-    target_folder: &str,
-    outline_id: &str,
-) -> Result<String, Error> {
-    let remote = client.get_document(outline_id)?;
-    let remote_norm = normalize_newlines(&remote.text);
-    let clean_title = sanitize_title_segment(&remote.title);
-    let mut ws_state = load_workspace_state(host, workspace).unwrap_or_default();
-
-    // If already linked in this workspace and still exists locally, update & open it.
-    if let Some(existing) = ws_state.records_by_outline.get(&remote.id).cloned()
-        && host.document_get(&existing.refmd_id).is_ok()
-    {
-        let _ = pull_single_document(host, client, &existing.refmd_id)?;
-        let _ = host.workspace_open(&OpenTarget {
-            document: Some(existing.refmd_id),
-            place: Some("tab".to_owned()),
-            ..OpenTarget::default()
-        });
-        return Ok(clean_title);
-    }
-
-    let mut folders = FolderIndex::load(host, workspace)?;
-    let folder_id = folders.ensure_path(host, workspace, target_folder)?;
-    let created = host.document_create(&CreateDocument {
-        workspace: workspace.to_owned(),
-        title: clean_title.clone(),
-        kind: None,
-        parent: folder_id,
-        text: Some(remote_norm.clone()),
-    })?;
-
-    let (rec, meta) = build_record_and_meta(&created.document, &remote, &clean_title, &remote_norm);
-    write_doc_meta(host, &created.document, &meta);
-    ws_state.excluded_outline_ids.remove(&remote.id);
-    ws_state.excluded_refmd_ids.remove(&created.document);
-    ws_state.records_by_outline.insert(remote.id.clone(), rec);
-    save_workspace_state(host, workspace, &ws_state)?;
-
-    let _ = host.workspace_open(&OpenTarget {
-        document: Some(created.document),
-        place: Some("tab".to_owned()),
-        ..OpenTarget::default()
-    });
-    Ok(clean_title)
-}
-
-/// Unlinks `document_id` from Outline without deleting either document.
-pub fn unlink_single_document<H: HostApi>(host: &H, document_id: &str) -> Result<String, Error> {
-    let doc = host.document_get(document_id)?;
-    let mut ws_state = load_workspace_state(host, &doc.workspace).unwrap_or_default();
-
-    let removed = ws_state.remove_by_refmd_id(document_id);
-    let doc_meta =
-        data_get::<H, DocumentLinkMeta>(host, &DataPlace::Document(document_id.to_owned()))?;
-
-    if removed.is_none() && doc_meta.is_none() {
-        return Err(Error::new(
-            "not_found",
-            "This note is not linked to an Outline document",
-        ));
-    }
-
-    if let Some(rec) = removed {
-        ws_state.excluded_outline_ids.insert(rec.outline_id);
-    } else if let Some(meta) = doc_meta {
-        ws_state.excluded_outline_ids.insert(meta.outline_id);
-    }
-    ws_state.excluded_refmd_ids.insert(document_id.to_owned());
-    save_workspace_state(host, &doc.workspace, &ws_state)?;
-    host.data_set_raw(
-        &DataPlace::Document(document_id.to_owned()),
-        &serde_json::Value::Null,
-    )?;
-    Ok(doc.title)
-}
-
-/// Clears exclusions in `workspace` so previously unlinked/excluded documents sync again.
-pub fn reinclude_excluded_notes<H: HostApi>(host: &H, workspace: &str) -> Result<(), Error> {
-    let mut state = load_workspace_state(host, workspace)?;
-    state.excluded_refmd_ids.clear();
-    state.excluded_outline_ids.clear();
-    save_workspace_state(host, workspace, &state)
 }

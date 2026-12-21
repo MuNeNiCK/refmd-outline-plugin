@@ -2,7 +2,7 @@
   "$schema": "https://app.refmd.io/schemas/plugin-manifest-v1.json",
   "id": "me.munenick.outline",
   "name": "$manifest.name",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "MuNeNiCK",
   "description": "$manifest.description",
   "format": 1,
@@ -16,54 +16,12 @@
   ],
   "contributes": {
     "settings": true,
-    "views": [
-      {
-        "id": "outline-panel",
-        "title": "$view.panel",
-        "icon": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='9'/><path d='M12 7v10'/><path d='M8 9.5h8'/><path d='M8 14.5h8'/></svg>",
-        "place": "sidebar"
-      }
-    ],
     "commands": [
       {
         "id": "sync-now",
         "title": "$command.sync-now",
         "icon": "refresh-cw",
         "ribbon": true
-      },
-      {
-        "id": "publish-note",
-        "title": "$command.publish-note",
-        "icon": "arrow-up",
-        "menus": ["file", "document", "editor", "tab"]
-      },
-      {
-        "id": "publish-to-collection",
-        "title": "$command.publish-to-collection",
-        "icon": "layers",
-        "menus": ["file", "document"]
-      },
-      {
-        "id": "pull-note",
-        "title": "$command.pull-note",
-        "icon": "arrow-down",
-        "menus": ["file", "document", "tab"]
-      },
-      {
-        "id": "search-import",
-        "title": "$command.search-import",
-        "icon": "search"
-      },
-      {
-        "id": "open-panel",
-        "title": "$command.open-panel",
-        "icon": "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='9'/><path d='M12 7v10'/><path d='M8 9.5h8'/><path d='M8 14.5h8'/></svg>"
-      },
-      {
-        "id": "unlink-note",
-        "title": "$command.unlink-note",
-        "icon": "x",
-        "menus": ["file", "document"]
       }
     ],
     "tasks": [

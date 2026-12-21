@@ -5,7 +5,7 @@
 use refmd_plugin_sdk::Error;
 use refmd_plugin_sdk::host::{
     CreateDocument, CreatedDocument, CreatedFolder, DataPlace, Document, DocumentSummary,
-    EditDocument, FetchRequest, FetchResponse, FolderSummary, OpenTarget,
+    EditDocument, FetchRequest, FetchResponse, FolderSummary,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -31,7 +31,6 @@ pub trait HostApi {
     fn credential_set(&self, name: &str, value: Option<&str>) -> Result<(), Error>;
     fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, Error>;
     fn notify(&self, title: &str, body: &str) -> Result<(), Error>;
-    fn workspace_open(&self, target: &OpenTarget) -> Result<(), Error>;
     fn settings_get_raw(&self) -> Result<Value, Error>;
     fn settings_set_raw(&self, value: &Value) -> Result<(), Error>;
     fn time_now(&self) -> Result<u64, Error>;
@@ -156,10 +155,6 @@ impl HostApi for SdkHost {
 
     fn notify(&self, title: &str, body: &str) -> Result<(), Error> {
         refmd_plugin_sdk::host::notify(title, body)
-    }
-
-    fn workspace_open(&self, target: &OpenTarget) -> Result<(), Error> {
-        refmd_plugin_sdk::host::workspace_open(target)
     }
 
     fn settings_get_raw(&self) -> Result<Value, Error> {

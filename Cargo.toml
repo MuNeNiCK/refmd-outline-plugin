@@ -1,10 +1,10 @@
 [package]
 name = "refmd-outline-plugin"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["MuNeNiCK <mune0127@munenick.me>"]
-description = "Outline Wiki bidirectional synchronization, publishing, and search-import plugin for RefMD."
+description = "Outline Wiki collection synchronization plugin for RefMD."
 repository = "https://github.com/munenick/refmd-outline-plugin"
 keywords = ["refmd", "outline", "plugin", "wasm", "markdown"]
 categories = ["wasm"]

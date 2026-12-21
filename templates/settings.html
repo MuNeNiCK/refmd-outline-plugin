@@ -10,11 +10,6 @@
     </div>
   {% endif %}
 
-  <div class="outline-banner">
-    <refmd-icon name="sliders-horizontal"></refmd-icon>
-    <span>{{ origin_hint }}</span>
-  </div>
-
   <section class="outline-card">
     <div class="outline-field">
       <label class="outline-label" for="field-base-url">{{ t("settings.base_url") }}</label>
@@ -46,13 +41,9 @@
     </div>
 
     <div class="outline-actions">
-      <button id="btn-test-connection" class="outline-btn" type="button">
-        <refmd-icon name="check"></refmd-icon>
-        <span>{{ t("settings.test_connection") }}</span>
-      </button>
-      <button id="btn-load-collections" class="outline-btn" type="button">
+      <button id="btn-connect" class="outline-btn" type="button">
         <refmd-icon name="refresh-cw"></refmd-icon>
-        <span>{{ t("settings.load_collections") }}</span>
+        <span>{{ t("settings.connect") }}</span>
       </button>
       {% if has_token %}
         <button id="btn-forget-token" class="outline-btn danger" type="button">
@@ -76,18 +67,18 @@
           {% endfor %}
         </select>
       </div>
+    {% else %}
+      <div class="outline-field">
+        <label class="outline-label" for="field-collection-id">{{ t("settings.collection_id_manual") }}</label>
+        <input
+          id="field-collection-id"
+          class="outline-input"
+          type="text"
+          value="{{ collection_id }}"
+          placeholder="{{ t('settings.collection_id_placeholder') }}"
+        />
+      </div>
     {% endif %}
-
-    <div class="outline-field">
-      <label class="outline-label" for="field-collection-id">{{ t("settings.collection_id_manual") }}</label>
-      <input
-        id="field-collection-id"
-        class="outline-input"
-        type="text"
-        value="{{ collection_id }}"
-        placeholder="{{ t('settings.collection_id_placeholder') }}"
-      />
-    </div>
 
     <div class="outline-field">
       <label class="outline-label" for="field-target-folder">{{ t("settings.target_folder") }}</label>
@@ -125,19 +116,14 @@
       <span>{{ t("settings.auto_sync") }}</span>
     </label>
 
-    <label class="outline-check-row" for="field-publish-on-create">
-      <input
-        id="field-publish-on-create"
-        type="checkbox"
-        {% if publish_on_create %}checked{% endif %}
-      />
-      <span>{{ t("settings.publish_on_create") }}</span>
-    </label>
-
     <div class="outline-actions">
       <button id="btn-save-settings" class="outline-btn primary" type="button">
         <refmd-icon name="check"></refmd-icon>
         <span>{{ t("settings.save") }}</span>
+      </button>
+      <button id="btn-sync-now" class="outline-btn" type="button">
+        <refmd-icon name="refresh-cw"></refmd-icon>
+        <span>{{ t("settings.sync_now") }}</span>
       </button>
     </div>
   </section>
