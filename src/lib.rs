@@ -9,8 +9,8 @@ pub mod sync;
 
 use std::collections::BTreeMap;
 
-use refmd_plugin_sdk::host::ViewAnswer;
-use refmd_plugin_sdk::{Error, Plugin, view_key};
+use refmd_sdk::host::ViewAnswer;
+use refmd_sdk::{Error, Plugin, view_key};
 use serde_json::{Value, json};
 
 use crate::config::{
@@ -22,20 +22,20 @@ use crate::host_bridge::{HostApi, SdkHost};
 use crate::outline::OutlineClient;
 use crate::sync::synchronize_workspace;
 
-refmd_plugin_sdk::manifest!(include_str!("../manifest.json"));
+refmd_sdk::manifest!(include_str!("../manifest.json"));
 
-refmd_plugin_sdk::locales! {
+refmd_sdk::locales! {
     "en" => include_str!("../locales/en.json"),
     "ja" => include_str!("../locales/ja.json"),
 }
 
-refmd_plugin_sdk::templates! {
+refmd_sdk::templates! {
     "settings" => include_str!("../templates/settings.html"),
 }
 
-refmd_plugin_sdk::style!(include_str!("../style.css"));
+refmd_sdk::style!(include_str!("../style.css"));
 
-refmd_plugin_sdk::plugin!(crate::OutlinePlugin);
+refmd_sdk::plugin!(crate::OutlinePlugin);
 
 #[derive(Clone, Debug, Default)]
 struct SettingsDraft {
@@ -568,7 +568,7 @@ mod tests {
 
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
-    use refmd_plugin_sdk::host::{
+    use refmd_sdk::host::{
         CreateAttachment, CreateDocument, CreatedAttachment, CreatedDocument, CreatedFolder,
         DataPlace, Document, DocumentSummary, EditDocument, FetchRequest, FetchResponse,
         FolderSummary,

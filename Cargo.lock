@@ -43,16 +43,16 @@ name = "refmd-outline-plugin"
 version = "0.1.3"
 dependencies = [
  "base64",
- "refmd-plugin-sdk",
+ "refmd-sdk",
  "serde",
  "serde_json",
 ]
 
 [[package]]
-name = "refmd-plugin-sdk"
-version = "0.1.0"
+name = "refmd-sdk"
+version = "0.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9679026074ed3898e87f53ac6943d5a6caeb9d228c31816a1f5ef3ceda1fd201"
+checksum = "aac41ffa2dd812e225fa1bba261df69de1229bd6674d9ac8f26bcfa076d87b55"
 dependencies = [
  "serde",
  "serde_json",

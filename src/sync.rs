@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use refmd_plugin_sdk::Error;
-use refmd_plugin_sdk::host::{CreateDocument, DataPlace, DocumentSummary};
+use refmd_sdk::Error;
+use refmd_sdk::host::{CreateDocument, DataPlace, DocumentSummary};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{

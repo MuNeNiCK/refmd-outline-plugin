@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use refmd_plugin_sdk::host::CreateAttachment;
+use refmd_sdk::host::CreateAttachment;
 
 use crate::config::extract_origin;
 use crate::host_bridge::HostApi;

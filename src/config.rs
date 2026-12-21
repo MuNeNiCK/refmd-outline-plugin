@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use refmd_plugin_sdk::Error;
-use refmd_plugin_sdk::host::DataPlace;
+use refmd_sdk::Error;
+use refmd_sdk::host::DataPlace;
 use serde::{Deserialize, Serialize};
 
 use crate::host_bridge::{HostApi, data_get, data_set, settings_set};

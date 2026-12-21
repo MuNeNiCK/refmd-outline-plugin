@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use refmd_plugin_sdk::Error;
-use refmd_plugin_sdk::host::FetchRequest;
+use refmd_sdk::Error;
+use refmd_sdk::host::FetchRequest;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

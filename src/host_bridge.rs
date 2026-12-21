@@ -1,9 +1,9 @@
-//! Host API abstraction over `refmd_plugin_sdk::host`, enabling deterministic
+//! Host API abstraction over `refmd_sdk::host`, enabling deterministic
 //! unit and integration testing outside WebAssembly while compiling to zero-cost
 //! direct SDK calls on `wasm32-wasip1`.
 
-use refmd_plugin_sdk::Error;
-use refmd_plugin_sdk::host::{
+use refmd_sdk::Error;
+use refmd_sdk::host::{
     CreateAttachment, CreateDocument, CreatedAttachment, CreatedDocument, CreatedFolder, DataPlace,
     Document, DocumentSummary, EditDocument, FetchRequest, FetchResponse, FolderSummary,
 };
@@ -93,37 +93,37 @@ pub fn save_text_if_changed<H: HostApi>(
     Ok(true)
 }
 
-/// Production host backed by `refmd_plugin_sdk`.
+/// Production host backed by `refmd_sdk`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SdkHost;
 
 impl HostApi for SdkHost {
     fn documents_list(&self, workspace: Option<&str>) -> Result<Vec<DocumentSummary>, Error> {
-        refmd_plugin_sdk::host::documents_list(workspace)
+        refmd_sdk::host::documents_list(workspace)
     }
 
     fn folders_list(&self, workspace: Option<&str>) -> Result<Vec<FolderSummary>, Error> {
-        refmd_plugin_sdk::host::folders_list(workspace)
+        refmd_sdk::host::folders_list(workspace)
     }
 
     fn document_get(&self, document: &str) -> Result<Document, Error> {
-        refmd_plugin_sdk::host::document_get(document)
+        refmd_sdk::host::document_get(document)
     }
 
     fn document_create(&self, request: &CreateDocument) -> Result<CreatedDocument, Error> {
-        refmd_plugin_sdk::host::document_create(request)
+        refmd_sdk::host::document_create(request)
     }
 
     fn document_edit(&self, request: &EditDocument) -> Result<(), Error> {
-        refmd_plugin_sdk::host::document_edit(request)
+        refmd_sdk::host::document_edit(request)
     }
 
     fn document_rename(&self, document: &str, title: &str) -> Result<(), Error> {
-        refmd_plugin_sdk::host::document_rename(document, title)
+        refmd_sdk::host::document_rename(document, title)
     }
 
     fn document_move(&self, document: &str, parent: Option<&str>) -> Result<(), Error> {
-        refmd_plugin_sdk::host::document_move(document, parent)
+        refmd_sdk::host::document_move(document, parent)
     }
 
     fn folder_create(
@@ -132,35 +132,35 @@ impl HostApi for SdkHost {
         title: &str,
         parent: Option<&str>,
     ) -> Result<CreatedFolder, Error> {
-        refmd_plugin_sdk::host::folder_create(workspace, title, parent)
+        refmd_sdk::host::folder_create(workspace, title, parent)
     }
 
     fn attachment_create(&self, request: &CreateAttachment) -> Result<CreatedAttachment, Error> {
-        refmd_plugin_sdk::host::attachment_create(request)
+        refmd_sdk::host::attachment_create(request)
     }
 
     fn data_get_raw(&self, place: &DataPlace) -> Result<Value, Error> {
-        Ok(refmd_plugin_sdk::host::data_get::<Value>(place)?.unwrap_or(Value::Null))
+        Ok(refmd_sdk::host::data_get::<Value>(place)?.unwrap_or(Value::Null))
     }
 
     fn data_set_raw(&self, place: &DataPlace, value: &Value) -> Result<(), Error> {
-        refmd_plugin_sdk::host::data_set(place, value)
+        refmd_sdk::host::data_set(place, value)
     }
 
     fn credential_get(&self, name: &str) -> Result<Option<String>, Error> {
-        refmd_plugin_sdk::host::credential_get(name)
+        refmd_sdk::host::credential_get(name)
     }
 
     fn credential_set(&self, name: &str, value: Option<&str>) -> Result<(), Error> {
-        refmd_plugin_sdk::host::credential_set(name, value)
+        refmd_sdk::host::credential_set(name, value)
     }
 
     fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, Error> {
-        refmd_plugin_sdk::host::fetch(request)
+        refmd_sdk::host::fetch(request)
     }
 
     fn notify(&self, title: &str, body: &str) -> Result<(), Error> {
-        refmd_plugin_sdk::host::notify(title, body)
+        refmd_sdk::host::notify(title, body)
     }
 
     fn progress_set(&self, label: &str, current: Option<u64>, total: Option<u64>) {
@@ -169,18 +169,18 @@ impl HostApi for SdkHost {
             "current": current,
             "total": total,
         });
-        let _ = refmd_plugin_sdk::call::<_, Value>("progress.set", &payload);
+        let _ = refmd_sdk::call::<_, Value>("progress.set", &payload);
     }
 
     fn settings_get_raw(&self) -> Result<Value, Error> {
-        Ok(refmd_plugin_sdk::host::settings_get::<Value>()?.unwrap_or(Value::Null))
+        Ok(refmd_sdk::host::settings_get::<Value>()?.unwrap_or(Value::Null))
     }
 
     fn settings_set_raw(&self, value: &Value) -> Result<(), Error> {
-        refmd_plugin_sdk::host::settings_set(value)
+        refmd_sdk::host::settings_set(value)
     }
 
     fn time_now(&self) -> Result<u64, Error> {
-        refmd_plugin_sdk::host::time_now()
+        refmd_sdk::host::time_now()
     }
 }
