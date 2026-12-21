@@ -32,6 +32,7 @@ pub trait HostApi {
     fn credential_set(&self, name: &str, value: Option<&str>) -> Result<(), Error>;
     fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, Error>;
     fn notify(&self, title: &str, body: &str) -> Result<(), Error>;
+    fn progress_set(&self, label: &str, current: Option<u64>, total: Option<u64>);
     fn settings_get_raw(&self) -> Result<Value, Error>;
     fn settings_set_raw(&self, value: &Value) -> Result<(), Error>;
     fn time_now(&self) -> Result<u64, Error>;
@@ -160,6 +161,15 @@ impl HostApi for SdkHost {
 
     fn notify(&self, title: &str, body: &str) -> Result<(), Error> {
         refmd_plugin_sdk::host::notify(title, body)
+    }
+
+    fn progress_set(&self, label: &str, current: Option<u64>, total: Option<u64>) {
+        let payload = serde_json::json!({
+            "label": label,
+            "current": current,
+            "total": total,
+        });
+        let _ = refmd_plugin_sdk::call::<_, Value>("progress.set", &payload);
     }
 
     fn settings_get_raw(&self) -> Result<Value, Error> {

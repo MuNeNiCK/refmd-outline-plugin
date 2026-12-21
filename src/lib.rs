@@ -157,7 +157,7 @@ impl OutlinePlugin {
             return Err(Error::invalid(msg));
         }
         let client = self.client_for(host, Some(&ws), &cfg, None)?;
-        let summary = synchronize_workspace(host, &client, &ws, &cfg)?;
+        let summary = synchronize_workspace(host, &client, &ws, &cfg, self.lang())?;
         let msg = self.format_sync_summary(&summary);
         self.notify_best_effort(host, &msg);
         Ok(Value::Null)
@@ -362,7 +362,7 @@ impl OutlinePlugin {
                         })?;
                     let client =
                         self.client_for(host, Some(&ws), &draft.config, typed_token.as_deref())?;
-                    let summary = synchronize_workspace(host, &client, &ws, &draft.config)?;
+                    let summary = synchronize_workspace(host, &client, &ws, &draft.config, &lang)?;
                     let msg = self.format_sync_summary(&summary);
                     self.notify_best_effort(host, &msg);
                     Ok(msg)
@@ -468,7 +468,7 @@ impl OutlinePlugin {
                 continue;
             };
             let client = OutlineClient::new(host, cfg.base_url.clone(), token);
-            if let Ok(summary) = synchronize_workspace(host, &client, &ws, &cfg)
+            if let Ok(summary) = synchronize_workspace(host, &client, &ws, &cfg, self.lang())
                 && summary.conflicts > 0
             {
                 let msg = locale::t_with(
@@ -625,6 +625,8 @@ mod tests {
         deny_network: bool,
         settings: Value,
         notifications: Vec<(String, String)>,
+        progress_updates: Vec<(String, Option<u64>, Option<u64>)>,
+        omit_parent_in_documents_list: bool,
         remote_collections: Vec<(String, String)>,
         remote_docs: BTreeMap<String, MockRemoteDoc>,
         remote_images: BTreeMap<String, MockRemoteImage>,
@@ -1030,17 +1032,52 @@ mod tests {
                         .collect();
                     json!({ "data": data })
                 }
+                "collections.documents" => {
+                    let cid = payload["id"].as_str().unwrap_or_default();
+                    let docs_in_col: Vec<MockRemoteDoc> = st
+                        .remote_docs
+                        .values()
+                        .filter(|d| d.collection_id == cid)
+                        .cloned()
+                        .collect();
+                    fn build_tree(docs: &[MockRemoteDoc], parent: Option<&str>) -> Vec<Value> {
+                        docs.iter()
+                            .filter(|d| d.parent_document_id.as_deref() == parent)
+                            .map(|d| {
+                                json!({
+                                    "id": d.id,
+                                    "title": d.title,
+                                    "url": d.url,
+                                    "children": build_tree(docs, Some(&d.id)),
+                                })
+                            })
+                            .collect()
+                    }
+                    json!({ "data": build_tree(&docs_in_col, None) })
+                }
+                "documents.info" => {
+                    let id = payload["id"].as_str().unwrap_or_default();
+                    let doc = st.remote_docs.get(id).expect("remote doc exists");
+                    json!({ "data": remote_to_json(doc) })
+                }
                 "documents.list" => {
                     let cid = payload["collectionId"].as_str();
                     let offset = payload["offset"].as_u64().unwrap_or(0) as usize;
                     let limit = payload["limit"].as_u64().unwrap_or(100) as usize;
+                    let omit_parent = st.omit_parent_in_documents_list;
                     let docs: Vec<Value> = st
                         .remote_docs
                         .values()
                         .filter(|d| cid.is_none_or(|c| d.collection_id == c))
                         .skip(offset)
                         .take(limit)
-                        .map(remote_to_json)
+                        .map(|d| {
+                            let mut val = remote_to_json(d);
+                            if omit_parent {
+                                val["parentDocumentId"] = Value::Null;
+                            }
+                            val
+                        })
                         .collect();
                     json!({ "data": docs })
                 }
@@ -1091,6 +1128,13 @@ mod tests {
                 .notifications
                 .push((title.to_owned(), body.to_owned()));
             Ok(())
+        }
+
+        fn progress_set(&self, label: &str, current: Option<u64>, total: Option<u64>) {
+            self.state
+                .borrow_mut()
+                .progress_updates
+                .push((label.to_owned(), current, total));
         }
 
         fn settings_get_raw(&self) -> Result<Value, Error> {
@@ -1529,5 +1573,79 @@ mod tests {
         let folders = host.folders_list(Some("ws1")).unwrap();
         assert!(folders.iter().any(|f| f.path == "Wiki"));
         assert!(folders.iter().any(|f| f.path == "Wiki/Outline"));
+    }
+
+    #[test]
+    fn preserves_nested_hierarchy_via_collections_documents_tree_and_reports_progress() {
+        let host = MockHost::new();
+        host.state.borrow_mut().omit_parent_in_documents_list = true;
+        host.add_remote_doc("d-root", "col-eng", None, "Engineering", "Root content");
+        host.add_remote_doc(
+            "d-child",
+            "col-eng",
+            Some("d-root"),
+            "Backend",
+            "Child content",
+        );
+        host.add_remote_doc(
+            "d-grand",
+            "col-eng",
+            Some("d-child"),
+            "Auth",
+            "Grandchild content",
+        );
+
+        let mut plugin = OutlinePlugin::default();
+        plugin
+            .handle_with_host(
+                &host,
+                "view.open",
+                json!({ "instance": "s1", "view": "settings", "place": "settings", "workspace": "ws1" }),
+            )
+            .unwrap();
+        plugin
+            .handle_with_host(
+                &host,
+                "view.event",
+                json!({
+                    "instance": "s1",
+                    "view": "settings",
+                    "workspace": "ws1",
+                    "event": {
+                        "target": "btn-sync-now",
+                        "type": "click",
+                        "fields": {
+                            "field-base-url": "https://wiki.example.com",
+                            "field-api-token": "ol_api_secret",
+                            "field-collection-id": "col-eng",
+                            "field-target-folder": "Outline"
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+
+        let listed = host.documents_list(Some("ws1")).unwrap();
+        assert_eq!(listed.len(), 3);
+        let root = listed.iter().find(|d| d.title == "Engineering").unwrap();
+        let child = listed.iter().find(|d| d.title == "Backend").unwrap();
+        let grand = listed.iter().find(|d| d.title == "Auth").unwrap();
+        assert_eq!(root.path, "Outline/Engineering");
+        assert_eq!(child.path, "Outline/Engineering/Backend");
+        assert_eq!(grand.path, "Outline/Engineering/Backend/Auth");
+
+        let updates = &host.state.borrow().progress_updates;
+        assert!(updates.len() >= 5);
+        assert!(
+            updates
+                .iter()
+                .any(|(_, cur, tot)| *cur == Some(1) && *tot == Some(3))
+        );
+        assert!(
+            updates
+                .iter()
+                .any(|(_, cur, tot)| *cur == Some(3) && *tot == Some(3))
+        );
+        assert_eq!(updates.last().unwrap().0, "");
     }
 }

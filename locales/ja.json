@@ -34,6 +34,10 @@
   "notify.sync_conflicts": "競合が %{conflicts} 件発生しました。ノート内の競合マーカーを確認してください。",
   "notify.images_imported": "（画像 %{count} 件を取り込みました）",
   "notify.images_failed": "（画像 %{count} 件の取得に失敗 — 外部ストレージのオリジン許可を確認してください）",
+  "progress.fetching": "Outline: コレクションのドキュメントを取得中…",
+  "progress.syncing_doc": "Outline: 同期中「%{title}」",
+  "progress.importing_doc": "Outline: 取り込み中「%{title}」",
+  "progress.pushing_doc": "Outline: 送信中「%{title}」",
   "error.missing_token": "Outline API キーが未設定です。上で API キーを登録してください。",
   "error.missing_collection": "同期対象の Outline コレクションが選択されていません。",
   "error.missing_workspace": "同期対象のワークスペースが見つかりません。"

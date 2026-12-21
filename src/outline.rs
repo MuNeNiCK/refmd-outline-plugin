@@ -31,6 +31,13 @@ pub struct OutlineCollection {
     pub name: String,
 }
 
+/// Authoritative parent link and title from `POST /api/collections.documents`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineTreeEntry {
+    pub parent_id: Option<String>,
+    pub title: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadedAttachment {
     pub filename: String,
@@ -245,12 +252,39 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
         Ok(collections)
     }
 
-    /// Lists all active (non-archived, non-deleted) documents in a collection.
+    /// Fetches the authoritative nested document tree for a collection via
+    /// `POST /api/collections.documents`.
+    pub fn list_collection_tree(
+        &self,
+        collection_id: &str,
+    ) -> Result<BTreeMap<String, OutlineTreeEntry>, Error> {
+        let resp: Value =
+            self.post_rpc("collections.documents", &json!({ "id": collection_id }))?;
+        let mut entries = BTreeMap::new();
+        if let Some(roots) = resp["data"].as_array() {
+            collect_tree_nodes(roots, None, &mut entries);
+        }
+        Ok(entries)
+    }
+
+    /// Fetches a single document via `POST /api/documents.info`.
+    pub fn get_document(&self, id: &str) -> Result<OutlineDocument, Error> {
+        let resp: Value = self.post_rpc("documents.info", &json!({ "id": id }))?;
+        OutlineDocument::from_api_json(&resp["data"])
+            .ok_or_else(|| Error::new("not_found", format!("Outline document {id} not found")))
+    }
+
+    /// Lists all active (non-archived, non-deleted) documents in a collection,
+    /// combining `collections.documents` (authoritative parent-child tree) with
+    /// paginated `documents.list` (and `documents.info` for any tree node missing
+    /// from the flat listing).
     pub fn list_collection_documents(
         &self,
         collection_id: &str,
-    ) -> Result<Vec<OutlineDocument>, Error> {
-        let mut out = Vec::new();
+    ) -> Result<(Vec<OutlineDocument>, BTreeMap<String, OutlineTreeEntry>), Error> {
+        let tree = self.list_collection_tree(collection_id).unwrap_or_default();
+
+        let mut by_id: BTreeMap<String, OutlineDocument> = BTreeMap::new();
         let mut offset = 0usize;
 
         for _ in 0..MAX_PAGES {
@@ -268,19 +302,54 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
                 break;
             };
             let count = items.len();
+            if count == 0 {
+                break;
+            }
+            let mut added_any = false;
             for item in items {
                 if let Some(doc) = OutlineDocument::from_api_json(item)
                     && doc.is_active()
+                    && !by_id.contains_key(&doc.id)
                 {
-                    out.push(doc);
+                    by_id.insert(doc.id.clone(), doc);
+                    added_any = true;
                 }
             }
-            if count < PAGE_LIMIT {
+            let page_limit = resp["pagination"]["limit"]
+                .as_u64()
+                .map(|v| v as usize)
+                .filter(|&v| v > 0)
+                .unwrap_or(PAGE_LIMIT);
+            let has_next_path = resp["pagination"]["nextPath"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !added_any || (count < page_limit && !has_next_path) {
                 break;
             }
             offset += count;
         }
-        Ok(out)
+
+        // Overlay authoritative parent relationships from `collections.documents`
+        // and fetch any tree node that `documents.list` did not return.
+        for (doc_id, entry) in &tree {
+            if let Some(doc) = by_id.get_mut(doc_id) {
+                if entry.parent_id.is_some() {
+                    doc.parent_document_id = entry.parent_id.clone();
+                }
+            } else if let Ok(mut fetched) = self.get_document(doc_id)
+                && fetched.is_active()
+            {
+                if entry.parent_id.is_some() {
+                    fetched.parent_document_id = entry.parent_id.clone();
+                }
+                if fetched.collection_id.is_none() {
+                    fetched.collection_id = Some(collection_id.to_owned());
+                }
+                by_id.insert(fetched.id.clone(), fetched);
+            }
+        }
+
+        Ok((by_id.into_values().collect(), tree))
     }
 
     /// Creates a new document in Outline via `POST /api/documents.create`.
@@ -397,6 +466,29 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
         Err(Error::failed(format!(
             "Outline attachment {attachment_id} exceeded redirect limit"
         )))
+    }
+}
+
+fn collect_tree_nodes(
+    nodes: &[Value],
+    parent_id: Option<&str>,
+    out: &mut BTreeMap<String, OutlineTreeEntry>,
+) {
+    for node in nodes {
+        let Some(id) = node["id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let title = node["title"].as_str().unwrap_or("Untitled").to_owned();
+        out.insert(
+            id.to_owned(),
+            OutlineTreeEntry {
+                parent_id: parent_id.map(str::to_owned),
+                title,
+            },
+        );
+        if let Some(children) = node["children"].as_array() {
+            collect_tree_nodes(children, Some(id), out);
+        }
     }
 }
 

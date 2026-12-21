@@ -107,14 +107,14 @@
       </select>
     </div>
 
-    <label class="outline-check-row" for="field-auto-sync">
+    <div class="outline-check-row">
       <input
         id="field-auto-sync"
         type="checkbox"
+        aria-label="{{ t('settings.auto_sync') }}"
         {% if auto_sync %}checked{% endif %}
       />
-      <span>{{ t("settings.auto_sync") }}</span>
-    </label>
+    </div>
 
     <div class="outline-actions">
       <button id="btn-save-settings" class="outline-btn primary" type="button">

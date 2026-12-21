@@ -34,6 +34,10 @@
   "notify.sync_conflicts": "Synced with %{conflicts} conflict(s). Review conflict markers in RefMD.",
   "notify.images_imported": "(%{count} image(s) imported)",
   "notify.images_failed": "(%{count} image(s) skipped — check image storage origin permissions)",
+  "progress.fetching": "Outline: Fetching collection documents…",
+  "progress.syncing_doc": "Outline: Syncing \"%{title}\"",
+  "progress.importing_doc": "Outline: Importing \"%{title}\"",
+  "progress.pushing_doc": "Outline: Pushing \"%{title}\"",
   "error.missing_token": "Outline API key is not configured. Add your API key above.",
   "error.missing_collection": "No target Outline collection is selected.",
   "error.missing_workspace": "No active workspace found."
