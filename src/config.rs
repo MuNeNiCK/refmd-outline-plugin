@@ -7,7 +7,7 @@ use refmd_plugin_sdk::Error;
 use refmd_plugin_sdk::host::DataPlace;
 use serde::{Deserialize, Serialize};
 
-use crate::host_bridge::{HostApi, data_get, data_set, settings_get, settings_set};
+use crate::host_bridge::{HostApi, data_get, data_set, settings_set};
 
 pub const DEFAULT_BASE_URL: &str = "https://app.getoutline.com";
 pub const DEFAULT_TARGET_FOLDER: &str = "Outline";
@@ -70,7 +70,7 @@ pub struct CachedCollection {
     pub name: String,
 }
 
-/// Configuration persisted in plugin settings (`settings.get` / `settings.set`).
+/// Per-workspace Outline synchronization configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutlineConfig {
     #[serde(default = "default_base_url")]
@@ -121,6 +121,35 @@ impl OutlineConfig {
         }
         Ok(self)
     }
+}
+
+/// Device-local fallback settings envelope keyed by workspace ID so settings
+/// still persist reliably even before workspace data permissions are granted
+/// or when opened without a workspace parameter.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredSettingsEnvelope {
+    #[serde(default)]
+    by_workspace: BTreeMap<String, OutlineConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default: Option<OutlineConfig>,
+}
+
+fn load_settings_envelope<H: HostApi>(host: &H) -> Result<StoredSettingsEnvelope, Error> {
+    let raw = host.settings_get_raw()?;
+    if raw.is_null() {
+        return Ok(StoredSettingsEnvelope::default());
+    }
+    if raw.get("by_workspace").is_some() || raw.get("default").is_some() {
+        return serde_json::from_value(raw).map_err(|e| Error::failed(e.to_string()));
+    }
+    // Migrate legacy v0.1.0 / v0.1.1 flat `OutlineConfig` stored directly in settings.
+    if let Ok(legacy) = serde_json::from_value::<OutlineConfig>(raw) {
+        return Ok(StoredSettingsEnvelope {
+            by_workspace: BTreeMap::new(),
+            default: Some(legacy),
+        });
+    }
+    Ok(StoredSettingsEnvelope::default())
 }
 
 /// Normalizes an Outline server URL to `https://host[:port][/subpath]` without
@@ -207,6 +236,11 @@ pub struct SyncedDocRecord {
     pub base_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_text: Option<String>,
+    /// Maps Outline attachment UUID -> RefMD local attachment URL so repeated
+    /// syncs never duplicate images and pushes back to Outline restore original
+    /// Outline attachment URLs cleanly.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub imported_attachments: BTreeMap<String, String>,
 }
 
 impl SyncedDocRecord {
@@ -240,8 +274,6 @@ pub struct DocumentLinkMeta {
 /// Persistent sync state stored in `DataPlace::Workspace(workspace_id)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSyncState {
-    /// Legacy v0.1.0 workspace config mirror (read-only fallback if plugin
-    /// settings have not been saved yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<OutlineConfig>,
     /// Keyed by Outline document UUID (`outline_id`).
@@ -257,31 +289,84 @@ pub struct WorkspaceSyncState {
     pub last_sync_ms: u64,
 }
 
-/// Loads plugin configuration from `settings.get` (the single source of truth).
-/// Falls back once to legacy v0.1.0 workspace data only when no plugin settings
-/// have been persisted yet.
-pub fn load_config<H: HostApi>(
-    host: &H,
-    legacy_workspace: Option<&str>,
-) -> Result<OutlineConfig, Error> {
-    if let Some(cfg) = settings_get::<H, OutlineConfig>(host)? {
-        return cfg.normalized();
-    }
-    if let Some(ws) = legacy_workspace
-        && !ws.is_empty()
-        && let Ok(Some(ws_state)) =
+/// Loads configuration for `workspace` (if provided).
+///
+/// Priority when `workspace` is `Some(ws)`:
+/// 1. `DataPlace::Workspace(ws)` (`ws_state.config`) — shared per-workspace config.
+/// 2. `settings.by_workspace[ws]` — device-local cache if workspace data is not yet writable.
+/// 3. `settings.default` — legacy v0.1.0 / v0.1.1 fallback.
+pub fn load_config<H: HostApi>(host: &H, workspace: Option<&str>) -> Result<OutlineConfig, Error> {
+    let env = load_settings_envelope(host)?;
+    if let Some(ws) = workspace.filter(|s| !s.is_empty()) {
+        if let Ok(Some(ws_state)) =
             data_get::<H, WorkspaceSyncState>(host, &DataPlace::Workspace(ws.to_owned()))
-        && let Some(legacy_cfg) = ws_state.config
-    {
-        return legacy_cfg.normalized();
+            && let Some(ws_cfg) = ws_state.config
+        {
+            return ws_cfg.normalized();
+        }
+        if let Some(cfg) = env.by_workspace.get(ws) {
+            return cfg.clone().normalized();
+        }
+        if let Some(cfg) = env.default {
+            return cfg.normalized();
+        }
+        return OutlineConfig::default().normalized();
+    }
+
+    if let Some(cfg) = env.default {
+        return cfg.normalized();
     }
     OutlineConfig::default().normalized()
 }
 
-/// Normalizes and persists plugin configuration into `settings.set`.
-pub fn save_config<H: HostApi>(host: &H, config: &OutlineConfig) -> Result<OutlineConfig, Error> {
+/// Loads configuration strictly configured for `workspace` (used by background
+/// `auto-sync` so unconfigured workspaces are never touched).
+pub fn load_workspace_configured<H: HostApi>(
+    host: &H,
+    workspace: &str,
+) -> Result<Option<OutlineConfig>, Error> {
+    if workspace.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(Some(ws_state)) =
+        data_get::<H, WorkspaceSyncState>(host, &DataPlace::Workspace(workspace.to_owned()))
+        && let Some(ws_cfg) = ws_state.config
+    {
+        return Ok(Some(ws_cfg.normalized()?));
+    }
+    let env = load_settings_envelope(host)?;
+    if let Some(cfg) = env.by_workspace.get(workspace) {
+        return Ok(Some(cfg.clone().normalized()?));
+    }
+    Ok(None)
+}
+
+/// Normalizes and persists `config` for `workspace`.
+///
+/// Writes to `DataPlace::Workspace(ws)` when `workspace` is known and permitted,
+/// and always persists to device `settings` (`by_workspace[ws]` or `default`) so
+/// edits survive even before workspace permissions are granted.
+pub fn save_config<H: HostApi>(
+    host: &H,
+    workspace: Option<&str>,
+    config: &OutlineConfig,
+) -> Result<OutlineConfig, Error> {
     let clean = config.clone().normalized()?;
-    settings_set(host, &clean)?;
+    let mut env = load_settings_envelope(host).unwrap_or_default();
+
+    if let Some(ws) = workspace.filter(|s| !s.is_empty()) {
+        env.by_workspace.insert(ws.to_owned(), clean.clone());
+        let place = DataPlace::Workspace(ws.to_owned());
+        if let Ok(existing) = data_get::<H, WorkspaceSyncState>(host, &place) {
+            let mut state = existing.unwrap_or_default();
+            state.config = Some(clean.clone());
+            let _ = data_set(host, &place, &state);
+        }
+    } else {
+        env.default = Some(clean.clone());
+    }
+
+    settings_set(host, &env)?;
     Ok(clean)
 }
 
@@ -303,14 +388,43 @@ pub fn save_workspace_state<H: HostApi>(
     data_set(host, &DataPlace::Workspace(workspace.to_owned()), state)
 }
 
-pub fn load_api_token<H: HostApi>(host: &H) -> Result<Option<String>, Error> {
+fn workspace_credential_key(workspace: &str) -> String {
+    format!("{CREDENTIAL_KEY_DEFAULT}:{workspace}")
+}
+
+/// Loads the Outline API token for `workspace` (falling back to the legacy
+/// unscoped key when upgrading from v0.1.0 / v0.1.1).
+pub fn load_api_token<H: HostApi>(
+    host: &H,
+    workspace: Option<&str>,
+) -> Result<Option<String>, Error> {
+    if let Some(ws) = workspace.filter(|s| !s.is_empty())
+        && let Some(tok) = host
+            .credential_get(&workspace_credential_key(ws))?
+            .and_then(|s| sanitize_api_token(&s))
+    {
+        return Ok(Some(tok));
+    }
     Ok(host
         .credential_get(CREDENTIAL_KEY_DEFAULT)?
         .and_then(|s| sanitize_api_token(&s)))
 }
 
-pub fn save_api_token<H: HostApi>(host: &H, token: Option<&str>) -> Result<(), Error> {
+/// Saves or clears the Outline API token for `workspace` on this device.
+pub fn save_api_token<H: HostApi>(
+    host: &H,
+    workspace: Option<&str>,
+    token: Option<&str>,
+) -> Result<(), Error> {
     let cleaned = token.and_then(sanitize_api_token);
+    if let Some(ws) = workspace.filter(|s| !s.is_empty()) {
+        host.credential_set(&workspace_credential_key(ws), cleaned.as_deref())?;
+        if cleaned.is_none() {
+            // Also clear legacy unscoped fallback so "Forget API key" fully clears state.
+            let _ = host.credential_set(CREDENTIAL_KEY_DEFAULT, None);
+        }
+        return Ok(());
+    }
     host.credential_set(CREDENTIAL_KEY_DEFAULT, cleaned.as_deref())
 }
 

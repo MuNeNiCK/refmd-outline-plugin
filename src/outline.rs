@@ -1,5 +1,5 @@
-//! Outline Wiki HTTPS RPC client (`POST /api/<method>`) built on top of
-//! RefMD's capability-checked `network.fetch` host function.
+//! Outline Wiki HTTPS RPC client (`POST /api/<method>`) and attachment
+//! downloader built on top of RefMD's capability-checked `network.fetch`.
 
 use std::collections::BTreeMap;
 
@@ -16,6 +16,8 @@ use crate::host_bridge::HostApi;
 
 const PAGE_LIMIT: usize = 100;
 const MAX_PAGES: usize = 50;
+const MAX_REDIRECT_HOPS: usize = 4;
+const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthInfo {
@@ -27,6 +29,13 @@ pub struct AuthInfo {
 pub struct OutlineCollection {
     pub id: String,
     pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadedAttachment {
+    pub filename: String,
+    pub media_type: String,
+    pub content_base64: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +118,10 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
             base_url: base_url.into(),
             token: token.into(),
         }
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     pub fn origin(&self) -> String {
@@ -282,5 +295,274 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
         let resp: Value = self.post_rpc("documents.update", req)?;
         OutlineDocument::from_api_json(&resp["data"])
             .ok_or_else(|| Error::failed("Outline documents.update returned no document"))
+    }
+
+    /// Downloads an Outline attachment by UUID via `GET /api/attachments.redirect?id=<id>`,
+    /// following redirects (without leaking the Outline Bearer token to cross-origin
+    /// object storage like S3/R2/MinIO).
+    pub fn download_attachment(&self, attachment_id: &str) -> Result<DownloadedAttachment, Error> {
+        let mut url = format!(
+            "{}/api/attachments.redirect?id={}",
+            self.base_url.trim_end_matches('/'),
+            attachment_id
+        );
+        let outline_origin = self.origin();
+
+        for _ in 0..MAX_REDIRECT_HOPS {
+            let mut headers = BTreeMap::new();
+            headers.insert("Accept".to_owned(), "*/*".to_owned());
+            if extract_origin(&url).eq_ignore_ascii_case(&outline_origin) {
+                headers.insert("Authorization".to_owned(), format!("Bearer {}", self.token));
+            }
+
+            let response = self.host.fetch(&FetchRequest {
+                url: url.clone(),
+                method: Some("GET".to_owned()),
+                headers,
+                body: None,
+            })?;
+
+            if (300..400).contains(&response.status) {
+                let Some(location) = header_value(&response.headers, "location") else {
+                    return Err(Error::failed(format!(
+                        "Outline attachment {attachment_id} returned HTTP {} without Location header",
+                        response.status
+                    )));
+                };
+                url = resolve_redirect_url(&url, location)?;
+                continue;
+            }
+
+            if !(200..300).contains(&response.status) {
+                return Err(Error::failed(format!(
+                    "Outline attachment {attachment_id} download failed (HTTP {})",
+                    response.status
+                )));
+            }
+
+            let Some(b64) = response.body.filter(|s| !s.is_empty()) else {
+                return Err(Error::failed(format!(
+                    "Outline attachment {attachment_id} returned empty body"
+                )));
+            };
+            let decoded = STANDARD
+                .decode(&b64)
+                .map_err(|e| Error::failed(format!("invalid base64 attachment body: {e}")))?;
+            if decoded.is_empty() || decoded.len() > MAX_ATTACHMENT_BYTES {
+                return Err(Error::failed(format!(
+                    "Outline attachment {attachment_id} size out of bounds ({} bytes)",
+                    decoded.len()
+                )));
+            }
+
+            let raw_ct = header_value(&response.headers, "content-type")
+                .map(|ct| {
+                    ct.split(';')
+                        .next()
+                        .unwrap_or(ct)
+                        .trim()
+                        .to_ascii_lowercase()
+                })
+                .unwrap_or_default();
+            if raw_ct == "text/html" || raw_ct == "application/json" {
+                return Err(Error::failed(format!(
+                    "Outline attachment {attachment_id} returned unexpected content-type {raw_ct}"
+                )));
+            }
+
+            let media_type = if raw_ct.starts_with("image/") {
+                raw_ct
+            } else if let Some(sniffed) = sniff_image_media_type(&decoded) {
+                sniffed.to_owned()
+            } else if !raw_ct.is_empty() && raw_ct != "application/octet-stream" {
+                raw_ct
+            } else {
+                "application/octet-stream".to_owned()
+            };
+
+            let ext = extension_for_media_type(&media_type);
+            let filename = header_value(&response.headers, "content-disposition")
+                .and_then(parse_content_disposition_filename)
+                .or_else(|| filename_from_url(&url))
+                .map(|name| ensure_safe_filename(&name, attachment_id, ext))
+                .unwrap_or_else(|| default_attachment_filename(attachment_id, ext));
+
+            return Ok(DownloadedAttachment {
+                filename,
+                media_type,
+                content_base64: b64,
+            });
+        }
+
+        Err(Error::failed(format!(
+            "Outline attachment {attachment_id} exceeded redirect limit"
+        )))
+    }
+}
+
+fn header_value<'a>(headers: &'a Value, wanted: &str) -> Option<&'a str> {
+    let obj = headers.as_object()?;
+    for (k, v) in obj {
+        if k.eq_ignore_ascii_case(wanted)
+            && let Some(s) = v.as_str()
+        {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_redirect_url(current: &str, location: &str) -> Result<String, Error> {
+    let loc = location.trim();
+    if loc.starts_with("https://") {
+        return Ok(loc.to_owned());
+    }
+    if loc.starts_with('/') {
+        return Ok(format!("{}{}", extract_origin(current), loc));
+    }
+    Err(Error::invalid(format!(
+        "Unsupported non-HTTPS redirect location: {loc}"
+    )))
+}
+
+fn sniff_image_media_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
+        return Some("image/avif");
+    }
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(256)])
+        .ok()
+        .map(str::trim_start)
+        .unwrap_or_default();
+    if head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg")) {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
+fn extension_for_media_type(media_type: &str) -> &'static str {
+    match media_type {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "image/avif" => "avif",
+        "image/bmp" => "bmp",
+        _ => "bin",
+    }
+}
+
+fn parse_content_disposition_filename(header: &str) -> Option<String> {
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix("filename*=") {
+            let val = rest.trim().trim_matches('"');
+            let raw = val.split("''").nth(1).unwrap_or(val);
+            let decoded = percent_decode_lossy(raw);
+            if !decoded.trim().is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    for part in header.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix("filename=") {
+            let val = rest.trim().trim_matches('"');
+            if !val.is_empty() {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn filename_from_url(url: &str) -> Option<String> {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let last = without_query.rsplit('/').next()?;
+    let decoded = percent_decode_lossy(last);
+    if decoded.contains('.')
+        && !decoded.starts_with("attachments.")
+        && !decoded.starts_with("files.")
+    {
+        Some(decoded)
+    } else {
+        None
+    }
+}
+
+fn default_attachment_filename(attachment_id: &str, ext: &str) -> String {
+    let short: String = attachment_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(12)
+        .collect();
+    let stem = if short.is_empty() { "image" } else { &short };
+    format!("outline-{stem}.{ext}")
+}
+
+fn ensure_safe_filename(raw: &str, attachment_id: &str, fallback_ext: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | '\r' | '\n' | '\0' => '_',
+            _ => c,
+        })
+        .take(120)
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.');
+    if cleaned.is_empty() {
+        return default_attachment_filename(attachment_id, fallback_ext);
+    }
+    if cleaned.contains('.') {
+        cleaned.to_owned()
+    } else {
+        format!("{cleaned}.{fallback_ext}")
+    }
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }

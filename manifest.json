@@ -2,11 +2,11 @@
   "$schema": "https://app.refmd.io/schemas/plugin-manifest-v1.json",
   "id": "me.munenick.outline",
   "name": "$manifest.name",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "MuNeNiCK",
   "description": "$manifest.description",
   "format": 1,
-  "scope": "both",
+  "scope": "workspace",
   "capabilities": [
     "documents:read",
     "documents:write",

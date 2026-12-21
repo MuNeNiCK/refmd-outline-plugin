@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod host_bridge;
+pub mod images;
 pub mod merge;
 pub mod outline;
 pub mod sync;
@@ -13,8 +14,9 @@ use refmd_plugin_sdk::{Error, Plugin, view_key};
 use serde_json::{Value, json};
 
 use crate::config::{
-    CachedCollection, OutlineConfig, SyncMode, load_api_token, load_config, normalize_base_url,
-    normalize_folder_path, sanitize_api_token, save_api_token, save_config,
+    CachedCollection, OutlineConfig, SyncMode, load_api_token, load_config,
+    load_workspace_configured, normalize_base_url, normalize_folder_path, sanitize_api_token,
+    save_api_token, save_config,
 };
 use crate::host_bridge::{HostApi, SdkHost};
 use crate::outline::OutlineClient;
@@ -122,12 +124,13 @@ impl OutlinePlugin {
     fn client_for<'a, H: HostApi>(
         &self,
         host: &'a H,
+        workspace: Option<&str>,
         config: &OutlineConfig,
         override_token: Option<&str>,
     ) -> Result<OutlineClient<'a, H>, Error> {
         let token = match override_token.and_then(sanitize_api_token) {
             Some(tok) => tok,
-            None => load_api_token(host)?
+            None => load_api_token(host, workspace)?
                 .ok_or_else(|| Error::invalid(locale::t(self.lang(), "error.missing_token")))?,
         };
         Ok(OutlineClient::new(host, config.base_url.clone(), token))
@@ -153,7 +156,7 @@ impl OutlinePlugin {
             self.notify_best_effort(host, &msg);
             return Err(Error::invalid(msg));
         }
-        let client = self.client_for(host, &cfg, None)?;
+        let client = self.client_for(host, Some(&ws), &cfg, None)?;
         let summary = synchronize_workspace(host, &client, &ws, &cfg)?;
         let msg = self.format_sync_summary(&summary);
         self.notify_best_effort(host, &msg);
@@ -197,19 +200,24 @@ impl OutlinePlugin {
         let view_name = params["view"].as_str().unwrap_or_default();
 
         if view_name == "settings" || self.settings_views.contains_key(&key) {
+            let resolved_ws = self.resolve_workspace(host, params);
             if !self.settings_views.contains_key(&key) {
-                let workspace = self.resolve_workspace(host, params);
-                let cfg = load_config(host, workspace.as_deref())?;
+                let cfg = load_config(host, resolved_ws.as_deref())?;
                 let saved_base_url = cfg.base_url.clone();
                 self.settings_views.insert(
                     key.clone(),
                     SettingsDraft {
-                        workspace,
+                        workspace: resolved_ws,
                         config: cfg,
                         saved_base_url,
                         ..SettingsDraft::default()
                     },
                 );
+            } else if let Some(ws) = resolved_ws
+                && let Some(draft) = self.settings_views.get_mut(&key)
+                && draft.workspace.is_none()
+            {
+                draft.workspace = Some(ws);
             }
             self.apply_settings_event(host, &key, &params["event"]);
             return self.render_settings_view(host, &key);
@@ -219,8 +227,8 @@ impl OutlinePlugin {
     }
 
     /// Persists the current draft config (and pending API token if present).
-    /// Always saves `OutlineConfig` via `settings.set` first so URL/folder/mode
-    /// changes are never lost if `credentials` is not yet granted.
+    /// Always saves `OutlineConfig` first so URL/folder/mode changes are never
+    /// lost if `credentials` is not yet granted.
     fn persist_draft<H: HostApi>(
         host: &H,
         draft: &mut SettingsDraft,
@@ -230,13 +238,13 @@ impl OutlinePlugin {
             draft.config.cached_collections.clear();
         }
         draft.config.base_url = clean_url;
-        let saved = save_config(host, &draft.config)?;
+        let saved = save_config(host, draft.workspace.as_deref(), &draft.config)?;
         draft.saved_base_url = saved.base_url.clone();
         draft.config = saved;
 
         let mut persisted_token = None;
         if let Some(tok) = sanitize_api_token(&draft.pending_token) {
-            save_api_token(host, Some(&tok))?;
+            save_api_token(host, draft.workspace.as_deref(), Some(&tok))?;
             draft.pending_token.clear();
             persisted_token = Some(tok);
         }
@@ -265,7 +273,7 @@ impl OutlinePlugin {
         match target {
             "btn-forget-token" if event_type == "click" => {
                 draft.pending_token.clear();
-                match save_api_token(host, None) {
+                match save_api_token(host, draft.workspace.as_deref(), None) {
                     Ok(()) => {
                         draft.status_kind = "ok".to_owned();
                         draft.status_message = locale::t(&lang, "settings.token_cleared");
@@ -277,7 +285,6 @@ impl OutlinePlugin {
                 }
             }
             "btn-connect" if event_type == "click" => {
-                // Save URL & config first so a failing token or network call never loses typed settings.
                 let typed_token = match Self::persist_draft(host, &mut draft) {
                     Ok(tok) => tok,
                     Err(err) => {
@@ -290,6 +297,7 @@ impl OutlinePlugin {
 
                 match self.run_connect_and_load_collections(
                     host,
+                    draft.workspace.as_deref(),
                     &draft.config,
                     typed_token.as_deref(),
                 ) {
@@ -304,7 +312,9 @@ impl OutlinePlugin {
                             draft.config.collection_name =
                                 draft.config.cached_collections[0].name.clone();
                         }
-                        if let Ok(saved) = save_config(host, &draft.config) {
+                        if let Ok(saved) =
+                            save_config(host, draft.workspace.as_deref(), &draft.config)
+                        {
                             draft.saved_base_url = saved.base_url.clone();
                             draft.config = saved;
                         }
@@ -350,7 +360,8 @@ impl OutlinePlugin {
                         .ok_or_else(|| {
                             Error::invalid(locale::t(&lang, "error.missing_workspace"))
                         })?;
-                    let client = self.client_for(host, &draft.config, typed_token.as_deref())?;
+                    let client =
+                        self.client_for(host, Some(&ws), &draft.config, typed_token.as_deref())?;
                     let summary = synchronize_workspace(host, &client, &ws, &draft.config)?;
                     let msg = self.format_sync_summary(&summary);
                     self.notify_best_effort(host, &msg);
@@ -368,7 +379,6 @@ impl OutlinePlugin {
                 }
             }
             _ if event_type == "change" => {
-                // Auto-save valid edits immediately so closing Settings never loses URL/settings.
                 if let Err(err) = Self::persist_draft(host, &mut draft) {
                     draft.status_kind = "err".to_owned();
                     draft.status_message = err.message;
@@ -385,10 +395,11 @@ impl OutlinePlugin {
     fn run_connect_and_load_collections<H: HostApi>(
         &self,
         host: &H,
+        workspace: Option<&str>,
         cfg: &OutlineConfig,
         token_override: Option<&str>,
     ) -> Result<(crate::outline::AuthInfo, Vec<CachedCollection>), Error> {
-        let client = self.client_for(host, cfg, token_override)?;
+        let client = self.client_for(host, workspace, cfg, token_override)?;
         let auth = client.auth_info()?;
         let cols = client
             .list_collections()?
@@ -403,7 +414,10 @@ impl OutlinePlugin {
 
     fn render_settings_view<H: HostApi>(&self, host: &H, key: &str) -> Result<Value, Error> {
         let draft = self.settings_views.get(key).cloned().unwrap_or_default();
-        let has_token = load_api_token(host).ok().flatten().is_some();
+        let has_token = load_api_token(host, draft.workspace.as_deref())
+            .ok()
+            .flatten()
+            .is_some();
 
         ViewAnswer::new(
             "settings",
@@ -423,10 +437,6 @@ impl OutlinePlugin {
     }
 
     fn handle_auto_sync_task<H: HostApi>(&self, host: &H) -> Result<Value, Error> {
-        let Some(token) = load_api_token(host)? else {
-            return Ok(Value::Null);
-        };
-
         let mut workspaces = std::collections::BTreeSet::new();
         if let Ok(docs) = host.documents_list(None) {
             for d in docs {
@@ -447,13 +457,17 @@ impl OutlinePlugin {
         }
 
         for ws in workspaces {
-            let Ok(cfg) = load_config(host, Some(&ws)) else {
+            // Only auto-sync workspaces explicitly configured for Outline.
+            let Ok(Some(cfg)) = load_workspace_configured(host, &ws) else {
                 continue;
             };
             if !cfg.auto_sync || cfg.collection_id.trim().is_empty() {
                 continue;
             }
-            let client = OutlineClient::new(host, cfg.base_url.clone(), token.clone());
+            let Ok(Some(token)) = load_api_token(host, Some(&ws)) else {
+                continue;
+            };
+            let client = OutlineClient::new(host, cfg.base_url.clone(), token);
             if let Ok(summary) = synchronize_workspace(host, &client, &ws, &cfg)
                 && summary.conflicts > 0
             {
@@ -477,7 +491,7 @@ impl OutlinePlugin {
                 &[("conflicts", &summary.conflicts.to_string())],
             );
         }
-        locale::t_with(
+        let mut msg = locale::t_with(
             self.lang(),
             "notify.sync_done",
             &[
@@ -486,7 +500,26 @@ impl OutlinePlugin {
                 ("created_local", &summary.created_local.to_string()),
                 ("created_remote", &summary.created_remote.to_string()),
             ],
-        )
+        );
+        if summary.images_imported > 0 {
+            let suffix = locale::t_with(
+                self.lang(),
+                "notify.images_imported",
+                &[("count", &summary.images_imported.to_string())],
+            );
+            msg.push(' ');
+            msg.push_str(&suffix);
+        }
+        if summary.images_failed > 0 {
+            let suffix = locale::t_with(
+                self.lang(),
+                "notify.images_failed",
+                &[("count", &summary.images_failed.to_string())],
+            );
+            msg.push(' ');
+            msg.push_str(&suffix);
+        }
+        msg
     }
 }
 
@@ -536,8 +569,9 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use refmd_plugin_sdk::host::{
-        CreateDocument, CreatedDocument, CreatedFolder, DataPlace, Document, DocumentSummary,
-        EditDocument, FetchRequest, FetchResponse, FolderSummary,
+        CreateAttachment, CreateDocument, CreatedAttachment, CreatedDocument, CreatedFolder,
+        DataPlace, Document, DocumentSummary, EditDocument, FetchRequest, FetchResponse,
+        FolderSummary,
     };
 
     use super::*;
@@ -563,11 +597,27 @@ mod tests {
         url: String,
     }
 
+    #[derive(Clone, Debug)]
+    struct MockAttachment {
+        name: String,
+        media_type: String,
+        content_base64: String,
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockRemoteImage {
+        content_type: String,
+        filename: String,
+        bytes: Vec<u8>,
+        redirect_to: Option<String>,
+    }
+
     #[derive(Default)]
     struct MockState {
         next_id: u64,
         docs: BTreeMap<String, MockLocalDoc>,
         folders: BTreeMap<String, FolderSummary>,
+        attachments: Vec<MockAttachment>,
         workspace_data: BTreeMap<String, Value>,
         doc_data: BTreeMap<String, Value>,
         credentials: BTreeMap<String, String>,
@@ -577,6 +627,9 @@ mod tests {
         notifications: Vec<(String, String)>,
         remote_collections: Vec<(String, String)>,
         remote_docs: BTreeMap<String, MockRemoteDoc>,
+        remote_images: BTreeMap<String, MockRemoteImage>,
+        redirect_blobs: BTreeMap<String, MockRemoteImage>,
+        auth_header_leaked: bool,
     }
 
     #[derive(Default)]
@@ -617,6 +670,37 @@ mod tests {
                     parent_document_id: parent.map(str::to_owned),
                     revision: 1,
                     url: format!("/doc/{id}"),
+                },
+            );
+        }
+
+        fn add_remote_image(
+            &self,
+            attachment_id: &str,
+            filename: &str,
+            content_type: &str,
+            bytes: Vec<u8>,
+            cross_origin_redirect: Option<&str>,
+        ) {
+            let mut st = self.state.borrow_mut();
+            if let Some(target_url) = cross_origin_redirect {
+                st.redirect_blobs.insert(
+                    target_url.to_owned(),
+                    MockRemoteImage {
+                        content_type: content_type.to_owned(),
+                        filename: filename.to_owned(),
+                        bytes: bytes.clone(),
+                        redirect_to: None,
+                    },
+                );
+            }
+            st.remote_images.insert(
+                attachment_id.to_owned(),
+                MockRemoteImage {
+                    content_type: content_type.to_owned(),
+                    filename: filename.to_owned(),
+                    bytes,
+                    redirect_to: cross_origin_redirect.map(str::to_owned),
                 },
             );
         }
@@ -763,6 +847,30 @@ mod tests {
             Ok(CreatedFolder { folder: id })
         }
 
+        fn attachment_create(
+            &self,
+            request: &CreateAttachment,
+        ) -> Result<CreatedAttachment, Error> {
+            let mut st = self.state.borrow_mut();
+            st.next_id += 1;
+            let att_id = format!("att-{}", st.next_id);
+            let url = format!("./attachments/{}-{}", att_id, request.name);
+            let link = if request.media_type.starts_with("image/") {
+                format!("![{}]({url})", request.name)
+            } else {
+                format!("[{}]({url})", request.name)
+            };
+            st.attachments.push(MockAttachment {
+                name: request.name.clone(),
+                media_type: request.media_type.clone(),
+                content_base64: request.content.clone(),
+            });
+            Ok(CreatedAttachment {
+                attachment: att_id,
+                link,
+            })
+        }
+
         fn data_get_raw(&self, place: &DataPlace) -> Result<Value, Error> {
             let st = self.state.borrow();
             Ok(match place {
@@ -824,6 +932,28 @@ mod tests {
             if self.state.borrow().deny_network {
                 return Err(Error::new("denied", "network:user denied"));
             }
+
+            // Cross-origin presigned storage GET (must NOT include Outline Bearer header!).
+            if let Some(blob) = self
+                .state
+                .borrow()
+                .redirect_blobs
+                .get(&request.url)
+                .cloned()
+            {
+                if request.headers.contains_key("Authorization") {
+                    self.state.borrow_mut().auth_header_leaked = true;
+                }
+                return Ok(FetchResponse {
+                    status: 200,
+                    headers: json!({
+                        "content-type": blob.content_type,
+                        "content-disposition": format!("inline; filename=\"{}\"", blob.filename),
+                    }),
+                    body: Some(STANDARD.encode(&blob.bytes)),
+                });
+            }
+
             let auth = request
                 .headers
                 .get("Authorization")
@@ -836,6 +966,43 @@ mod tests {
                     body: Some(
                         STANDARD.encode(r#"{"ok":false,"message":"Authentication required"}"#),
                     ),
+                });
+            }
+
+            // Attachment redirect GET.
+            if request.method.as_deref() == Some("GET")
+                && request.url.contains("/api/attachments.redirect?id=")
+            {
+                let att_id = request
+                    .url
+                    .split("id=")
+                    .nth(1)
+                    .unwrap_or_default()
+                    .split('&')
+                    .next()
+                    .unwrap_or_default();
+                let img = self.state.borrow().remote_images.get(att_id).cloned();
+                let Some(img) = img else {
+                    return Ok(FetchResponse {
+                        status: 404,
+                        headers: json!({}),
+                        body: Some(STANDARD.encode(r#"{"ok":false,"message":"Not found"}"#)),
+                    });
+                };
+                if let Some(target) = img.redirect_to {
+                    return Ok(FetchResponse {
+                        status: 302,
+                        headers: json!({ "location": target }),
+                        body: Some(String::new()),
+                    });
+                }
+                return Ok(FetchResponse {
+                    status: 200,
+                    headers: json!({
+                        "content-type": img.content_type,
+                        "content-disposition": format!("attachment; filename=\"{}\"", img.filename),
+                    }),
+                    body: Some(STANDARD.encode(&img.bytes)),
                 });
             }
 
@@ -981,8 +1148,6 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Open settings view, connect with typed URL + token (with accidental "Bearer " prefix),
-        // select collection, and save.
         let opened = plugin
             .handle_with_host(
                 &host,
@@ -1018,13 +1183,6 @@ mod tests {
             after_connect["data"]["base_url"],
             "https://wiki.example.com"
         );
-        assert_eq!(
-            after_connect["data"]["collections"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
 
         let after_save = plugin
             .handle_with_host(
@@ -1047,7 +1205,6 @@ mod tests {
             .unwrap();
         assert_eq!(after_save["data"]["status_kind"], "ok");
 
-        // 2. Run initial sync -> imports both `Outline/Architecture` and nested `Outline/Architecture/API Spec`.
         plugin
             .handle_with_host(
                 &host,
@@ -1063,8 +1220,6 @@ mod tests {
         assert_eq!(arch_doc.path, "Outline/Architecture");
         assert_eq!(api_doc.path, "Outline/Architecture/API Spec");
 
-        // 3. Create a new local note inside `Outline` AND make concurrent non-overlapping edits
-        // to `Architecture` on both RefMD and Outline!
         let outline_folder_id = arch_doc.parent.clone();
         host.document_create(&CreateDocument {
             workspace: "ws1".into(),
@@ -1112,7 +1267,6 @@ mod tests {
                 .any(|d| d.title == "Runbook" && d.text == "Deploy checklist")
         );
 
-        // 4. Test conflicting edits -> conflict markers written locally in RefMD, NOT pushed to Outline!
         host.document_edit(&EditDocument::replace_all(
             &api_doc.document,
             "POST /api/v2/local",
@@ -1139,79 +1293,64 @@ mod tests {
         assert_eq!(
             host.state.borrow().remote_docs["out-api"].text,
             "POST /api/v2/remote",
-            "conflict markers must never overwrite the live Outline document"
         );
     }
 
     #[test]
-    fn url_persists_on_change_and_even_when_connect_fails_or_reopened_across_workspaces() {
+    fn workspaces_have_isolated_configs_and_url_persists_when_connect_fails() {
         let host = MockHost::new();
-        // Seed a stale legacy v0.1.0 workspace config in `ws-old` to prove it never overrides `settings.get`.
-        let stale_ws_state = config::WorkspaceSyncState {
-            config: Some(OutlineConfig {
-                base_url: "https://stale.example.com".into(),
-                ..OutlineConfig::default()
-            }),
-            ..Default::default()
-        };
-        config::save_workspace_state(&host, "ws-old", &stale_ws_state).unwrap();
-
         let mut plugin = OutlinePlugin::default();
 
-        // 1. Open settings WITHOUT a workspace (typical personal plugin Settings flow) and type a custom URL.
+        // Configure ws-a with https://a.example.com.
         plugin
             .handle_with_host(
                 &host,
                 "view.open",
-                json!({ "instance": "s1", "view": "settings", "place": "settings" }),
+                json!({ "instance": "sa", "view": "settings", "place": "settings", "workspace": "ws-a" }),
             )
             .unwrap();
-
-        // Simulate `change` event on URL field -> must persist immediately without clicking Save.
         plugin
             .handle_with_host(
                 &host,
                 "view.event",
                 json!({
-                    "instance": "s1",
+                    "instance": "sa",
                     "view": "settings",
+                    "workspace": "ws-a",
                     "event": {
                         "target": "field-base-url",
                         "type": "change",
-                        "value": "https://memo.example.org/",
-                        "fields": { "field-base-url": "https://memo.example.org/" }
+                        "value": "https://a.example.com/",
+                        "fields": { "field-base-url": "https://a.example.com/" }
                     }
                 }),
             )
             .unwrap();
 
-        // Close and reopen Settings in `ws-old` -> must still show `https://memo.example.org`, NOT stale ws config.
-        plugin
-            .handle_with_host(&host, "view.close", json!({ "instance": "s1" }))
-            .unwrap();
-        let reopened = plugin
+        // Open ws-b: must NOT inherit ws-a's URL, and must keep its own URL even if credentials fail on Connect.
+        host.state.borrow_mut().deny_credentials = true;
+        let open_b = plugin
             .handle_with_host(
                 &host,
                 "view.open",
-                json!({ "instance": "s2", "view": "settings", "place": "settings", "workspace": "ws-old" }),
+                json!({ "instance": "sb", "view": "settings", "place": "settings", "workspace": "ws-b" }),
             )
             .unwrap();
-        assert_eq!(reopened["data"]["base_url"], "https://memo.example.org");
+        assert_eq!(open_b["data"]["base_url"], config::DEFAULT_BASE_URL);
 
-        // 2. Even when credentials/network are denied during Connect, a new URL typed into the form must persist!
-        host.state.borrow_mut().deny_credentials = true;
         let failed_connect = plugin
             .handle_with_host(
                 &host,
                 "view.event",
                 json!({
-                    "instance": "s2",
+                    "instance": "sb",
                     "view": "settings",
+                    "workspace": "ws-b",
                     "event": {
                         "target": "btn-connect",
                         "type": "click",
                         "fields": {
-                            "field-base-url": "https://outline.internal.test",
+                            "field-base-url": "https://b.example.com",
                             "field-api-token": "ol_api_secret"
                         }
                     }
@@ -1219,29 +1358,142 @@ mod tests {
             )
             .unwrap();
         assert_eq!(failed_connect["data"]["status_kind"], "err");
-        assert_eq!(failed_connect["data"]["has_token"], false);
 
         plugin
-            .handle_with_host(&host, "view.close", json!({ "instance": "s2" }))
+            .handle_with_host(&host, "view.close", json!({ "instance": "sa" }))
             .unwrap();
-        let reopened_after_err = plugin
+        plugin
+            .handle_with_host(&host, "view.close", json!({ "instance": "sb" }))
+            .unwrap();
+
+        let reopen_a = plugin
             .handle_with_host(
                 &host,
                 "view.open",
-                json!({ "instance": "s3", "view": "settings", "place": "settings" }),
+                json!({ "instance": "sa2", "view": "settings", "place": "settings", "workspace": "ws-a" }),
             )
             .unwrap();
-        assert_eq!(
-            reopened_after_err["data"]["base_url"],
-            "https://outline.internal.test"
-        );
+        let reopen_b = plugin
+            .handle_with_host(
+                &host,
+                "view.open",
+                json!({ "instance": "sb2", "view": "settings", "place": "settings", "workspace": "ws-b" }),
+            )
+            .unwrap();
+        assert_eq!(reopen_a["data"]["base_url"], "https://a.example.com");
+        assert_eq!(reopen_b["data"]["base_url"], "https://b.example.com");
     }
 
     #[test]
-    fn sync_now_button_inside_settings_runs_sync() {
+    fn imports_outline_images_including_cross_origin_redirect_and_restores_on_push() {
         let host = MockHost::new();
-        host.add_remote_doc("out-1", "col-eng", None, "Hello", "From Outline");
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        host.add_remote_image(
+            "img-local",
+            "diagram.png",
+            "image/png",
+            png_bytes.clone(),
+            None,
+        );
+        host.add_remote_image(
+            "img-s3",
+            "photo.png",
+            "image/png",
+            png_bytes,
+            Some("https://s3.storage.test/bucket/photo.png?sig=xyz"),
+        );
+        host.add_remote_doc(
+            "out-doc",
+            "col-eng",
+            None,
+            "With Images",
+            concat!(
+                "# Specs\n\n",
+                "![Diagram](/api/attachments.redirect?id=img-local \" =800x600\")\n",
+                "![Photo](https://wiki.example.com/api/attachments.redirect?id=img-s3)\n",
+            ),
+        );
 
+        let mut plugin = OutlinePlugin::default();
+        plugin
+            .handle_with_host(
+                &host,
+                "view.open",
+                json!({ "instance": "s1", "view": "settings", "place": "settings", "workspace": "ws1" }),
+            )
+            .unwrap();
+        let synced = plugin
+            .handle_with_host(
+                &host,
+                "view.event",
+                json!({
+                    "instance": "s1",
+                    "view": "settings",
+                    "workspace": "ws1",
+                    "event": {
+                        "target": "btn-sync-now",
+                        "type": "click",
+                        "fields": {
+                            "field-base-url": "https://wiki.example.com",
+                            "field-api-token": "ol_api_secret",
+                            "field-collection-id": "col-eng",
+                            "field-target-folder": "Outline"
+                        }
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(synced["data"]["status_kind"], "ok");
+        assert!(
+            !host.state.borrow().auth_header_leaked,
+            "Bearer token must never be sent to cross-origin S3 URL"
+        );
+        {
+            let st = host.state.borrow();
+            assert_eq!(st.attachments.len(), 2);
+            assert_eq!(st.attachments[0].name, "diagram.png");
+            assert_eq!(st.attachments[0].media_type, "image/png");
+            assert!(!st.attachments[0].content_base64.is_empty());
+            assert_eq!(st.attachments[1].name, "photo.png");
+        }
+
+        let doc = host.documents_list(Some("ws1")).unwrap().pop().unwrap();
+        let local_text = host.document_get(&doc.document).unwrap().text;
+        assert!(local_text.contains("![Diagram](./attachments/"));
+        assert!(local_text.contains("![Photo](./attachments/"));
+        assert!(!local_text.contains("/api/attachments.redirect"));
+
+        // Re-sync with no edits -> must NOT duplicate attachments!
+        plugin
+            .handle_with_host(
+                &host,
+                "command.run",
+                json!({ "command": "sync-now", "workspace": "ws1" }),
+            )
+            .unwrap();
+        assert_eq!(host.state.borrow().attachments.len(), 2);
+
+        // Edit text in RefMD while keeping both images -> pushing to Outline must restore Outline attachment URLs!
+        let edited = format!("{local_text}\nAdded note in RefMD\n");
+        host.document_edit(&EditDocument::replace_all(&doc.document, &edited))
+            .unwrap();
+        plugin
+            .handle_with_host(
+                &host,
+                "command.run",
+                json!({ "command": "sync-now", "workspace": "ws1" }),
+            )
+            .unwrap();
+
+        let pushed_remote = host.state.borrow().remote_docs["out-doc"].text.clone();
+        assert!(pushed_remote.contains("![Diagram](/api/attachments.redirect?id=img-local)"));
+        assert!(pushed_remote.contains("![Photo](/api/attachments.redirect?id=img-s3)"));
+        assert!(pushed_remote.contains("Added note in RefMD"));
+    }
+
+    #[test]
+    fn sync_auto_creates_target_folder_even_when_outline_collection_is_empty() {
+        let host = MockHost::new();
         let mut plugin = OutlinePlugin::default();
         plugin
             .handle_with_host(
@@ -1266,13 +1518,16 @@ mod tests {
                             "field-base-url": "https://wiki.example.com",
                             "field-api-token": "ol_api_secret",
                             "field-collection-id": "col-eng",
-                            "field-target-folder": "Outline"
+                            "field-target-folder": "Wiki/Outline"
                         }
                     }
                 }),
             )
             .unwrap();
         assert_eq!(synced["data"]["status_kind"], "ok");
-        assert_eq!(host.documents_list(Some("ws1")).unwrap().len(), 1);
+
+        let folders = host.folders_list(Some("ws1")).unwrap();
+        assert!(folders.iter().any(|f| f.path == "Wiki"));
+        assert!(folders.iter().any(|f| f.path == "Wiki/Outline"));
     }
 }

@@ -11,6 +11,9 @@ use crate::config::{
     load_workspace_state, normalize_folder_path, save_workspace_state,
 };
 use crate::host_bridge::{HostApi, data_set, save_text_if_changed};
+use crate::images::{
+    import_outline_images, localize_known_outline_images, restore_outline_image_urls,
+};
 use crate::merge::{content_hash, merge_three_way, normalize_newlines};
 use crate::outline::{CreateOutlineDoc, OutlineClient, OutlineDocument, UpdateOutlineDoc};
 
@@ -22,6 +25,8 @@ pub struct SyncSummary {
     pub created_remote: usize,
     pub conflicts: usize,
     pub unlinked_remote_deleted: usize,
+    pub images_imported: usize,
+    pub images_failed: usize,
 }
 
 pub fn is_markdown_kind(kind: &str) -> bool {
@@ -198,6 +203,7 @@ fn build_record_and_meta(
     remote: &OutlineDocument,
     synced_title: &str,
     synced_text: &str,
+    imported_attachments: BTreeMap<String, String>,
 ) -> (SyncedDocRecord, DocumentLinkMeta) {
     let norm = normalize_newlines(synced_text);
     let hash = content_hash(&norm);
@@ -215,6 +221,7 @@ fn build_record_and_meta(
         base_title: synced_title.to_owned(),
         base_hash: hash.clone(),
         base_text: snap.clone(),
+        imported_attachments,
     };
 
     let meta = DocumentLinkMeta {
@@ -251,6 +258,12 @@ pub fn synchronize_workspace<H: HostApi>(
     let mut folders = FolderIndex::load(host, workspace)?;
     let target_folder = normalize_folder_path(&config.target_folder);
 
+    // Ensure the configured target folder exists in RefMD even when the
+    // Outline collection is empty or sync is push-only.
+    if !target_folder.is_empty() {
+        let _ = folders.ensure_path(host, workspace, &target_folder)?;
+    }
+
     // 1. Fetch remote documents in collection and local Markdown documents in workspace.
     let remote_docs = client.list_collection_documents(collection_id)?;
     let remote_by_id: BTreeMap<String, OutlineDocument> =
@@ -277,13 +290,10 @@ pub fn synchronize_workspace<H: HostApi>(
 
         match (has_local, has_remote) {
             (false, _) => {
-                // Deleted locally in RefMD: unlink from sync state without destroying team wiki doc,
-                // and mark outline_id excluded so auto-sync doesn't immediately re-import it.
                 state.records_by_outline.remove(&outline_id);
                 state.excluded_outline_ids.insert(outline_id);
             }
             (true, false) => {
-                // Deleted or archived in Outline: keep local note safe and exclude from future pushes.
                 state.records_by_outline.remove(&outline_id);
                 state.excluded_refmd_ids.insert(rec.refmd_id.clone());
                 let _ =
@@ -310,8 +320,13 @@ pub fn synchronize_workspace<H: HostApi>(
         let local_doc = host.document_get(&rec.refmd_id)?;
         let local_norm = normalize_newlines(&local_doc.text);
         let remote_norm = normalize_newlines(&remote.text);
+        let remote_localized = localize_known_outline_images(
+            &remote_norm,
+            client.base_url(),
+            &rec.imported_attachments,
+        );
         let local_hash = content_hash(&local_norm);
-        let remote_hash = content_hash(&remote_norm);
+        let remote_hash = content_hash(&remote_localized);
 
         let local_changed = local_hash != rec.base_hash || local_doc.title != rec.base_title;
         let remote_changed = remote_hash != rec.base_hash
@@ -319,7 +334,35 @@ pub fn synchronize_workspace<H: HostApi>(
             || remote.parent_document_id != rec.parent_outline_id;
 
         match (local_changed, remote_changed, config.sync_mode) {
-            (false, false, _) => {}
+            (false, false, _) => {
+                // Retry importing any Outline images that were previously unimported (e.g.
+                // after an upgrade from v0.1.1 or after granting an image storage origin).
+                if config.sync_mode.allows_pull() {
+                    let mut imported_map = rec.imported_attachments.clone();
+                    let (with_imgs, newly_imported, failed) = import_outline_images(
+                        host,
+                        client,
+                        &rec.refmd_id,
+                        &remote_norm,
+                        &mut imported_map,
+                    );
+                    summary.images_imported += newly_imported;
+                    summary.images_failed += failed;
+                    if newly_imported > 0 {
+                        save_text_if_changed(host, &rec.refmd_id, &with_imgs)?;
+                        let (new_rec, meta) = build_record_and_meta(
+                            &rec.refmd_id,
+                            remote,
+                            &local_doc.title,
+                            &with_imgs,
+                            imported_map,
+                        );
+                        write_doc_meta(host, &rec.refmd_id, &meta);
+                        state.records_by_outline.insert(outline_id, new_rec);
+                        summary.pulled += 1;
+                    }
+                }
+            }
             (false, true, mode) if mode.allows_pull() => {
                 let desired_title = sanitize_title_segment(&remote.title);
                 if local_doc.title != desired_title {
@@ -334,29 +377,62 @@ pub fn synchronize_workspace<H: HostApi>(
                         host.document_move(&rec.refmd_id, folder_id.as_deref())?;
                     }
                 }
-                save_text_if_changed(host, &rec.refmd_id, &remote_norm)?;
-                let (new_rec, meta) =
-                    build_record_and_meta(&rec.refmd_id, remote, &desired_title, &remote_norm);
+                let mut imported_map = rec.imported_attachments.clone();
+                let (final_remote, img_ok, img_err) = import_outline_images(
+                    host,
+                    client,
+                    &rec.refmd_id,
+                    &remote_norm,
+                    &mut imported_map,
+                );
+                summary.images_imported += img_ok;
+                summary.images_failed += img_err;
+
+                save_text_if_changed(host, &rec.refmd_id, &final_remote)?;
+                let (new_rec, meta) = build_record_and_meta(
+                    &rec.refmd_id,
+                    remote,
+                    &desired_title,
+                    &final_remote,
+                    imported_map,
+                );
                 write_doc_meta(host, &rec.refmd_id, &meta);
                 state.records_by_outline.insert(outline_id, new_rec);
                 summary.pulled += 1;
             }
             (true, false, mode) if mode.allows_push() => {
+                let push_text = restore_outline_image_urls(&local_norm, &rec.imported_attachments);
                 let updated = client.update_document(&UpdateOutlineDoc {
                     id: &remote.id,
                     title: &local_doc.title,
-                    text: &local_norm,
+                    text: &push_text,
                     publish: None,
                 })?;
-                let (new_rec, meta) =
-                    build_record_and_meta(&rec.refmd_id, &updated, &local_doc.title, &local_norm);
+                let (new_rec, meta) = build_record_and_meta(
+                    &rec.refmd_id,
+                    &updated,
+                    &local_doc.title,
+                    &local_norm,
+                    rec.imported_attachments,
+                );
                 write_doc_meta(host, &rec.refmd_id, &meta);
                 state.records_by_outline.insert(outline_id, new_rec);
                 summary.pushed += 1;
             }
             (true, true, SyncMode::Bidirectional) => {
+                let mut imported_map = rec.imported_attachments.clone();
+                let (final_remote, img_ok, img_err) = import_outline_images(
+                    host,
+                    client,
+                    &rec.refmd_id,
+                    &remote_norm,
+                    &mut imported_map,
+                );
+                summary.images_imported += img_ok;
+                summary.images_failed += img_err;
+
                 let base = rec.base_text.as_deref().unwrap_or("");
-                let merged = merge_three_way(base, &local_norm, &remote_norm);
+                let merged = merge_three_way(base, &local_norm, &final_remote);
                 let chosen_title = if remote.title != rec.base_title {
                     sanitize_title_segment(&remote.title)
                 } else {
@@ -369,20 +445,31 @@ pub fn synchronize_workspace<H: HostApi>(
                 save_text_if_changed(host, &rec.refmd_id, &merged.text)?;
 
                 if merged.has_conflicts {
-                    let (new_rec, meta) =
-                        build_record_and_meta(&rec.refmd_id, remote, &chosen_title, &remote_norm);
+                    let (new_rec, meta) = build_record_and_meta(
+                        &rec.refmd_id,
+                        remote,
+                        &chosen_title,
+                        &final_remote,
+                        imported_map,
+                    );
                     write_doc_meta(host, &rec.refmd_id, &meta);
                     state.records_by_outline.insert(outline_id, new_rec);
                     summary.conflicts += 1;
                 } else {
+                    let push_text = restore_outline_image_urls(&merged.text, &imported_map);
                     let updated = client.update_document(&UpdateOutlineDoc {
                         id: &remote.id,
                         title: &chosen_title,
-                        text: &merged.text,
+                        text: &push_text,
                         publish: None,
                     })?;
-                    let (new_rec, meta) =
-                        build_record_and_meta(&rec.refmd_id, &updated, &chosen_title, &merged.text);
+                    let (new_rec, meta) = build_record_and_meta(
+                        &rec.refmd_id,
+                        &updated,
+                        &chosen_title,
+                        &merged.text,
+                        imported_map,
+                    );
                     write_doc_meta(host, &rec.refmd_id, &meta);
                     state.records_by_outline.insert(outline_id, new_rec);
                     summary.pulled += 1;
@@ -394,22 +481,44 @@ pub fn synchronize_workspace<H: HostApi>(
                 if local_doc.title != desired_title {
                     host.document_rename(&rec.refmd_id, &desired_title)?;
                 }
-                save_text_if_changed(host, &rec.refmd_id, &remote_norm)?;
-                let (new_rec, meta) =
-                    build_record_and_meta(&rec.refmd_id, remote, &desired_title, &remote_norm);
+                let mut imported_map = rec.imported_attachments.clone();
+                let (final_remote, img_ok, img_err) = import_outline_images(
+                    host,
+                    client,
+                    &rec.refmd_id,
+                    &remote_norm,
+                    &mut imported_map,
+                );
+                summary.images_imported += img_ok;
+                summary.images_failed += img_err;
+
+                save_text_if_changed(host, &rec.refmd_id, &final_remote)?;
+                let (new_rec, meta) = build_record_and_meta(
+                    &rec.refmd_id,
+                    remote,
+                    &desired_title,
+                    &final_remote,
+                    imported_map,
+                );
                 write_doc_meta(host, &rec.refmd_id, &meta);
                 state.records_by_outline.insert(outline_id, new_rec);
                 summary.pulled += 1;
             }
             (true, true, SyncMode::PushOnly) => {
+                let push_text = restore_outline_image_urls(&local_norm, &rec.imported_attachments);
                 let updated = client.update_document(&UpdateOutlineDoc {
                     id: &remote.id,
                     title: &local_doc.title,
-                    text: &local_norm,
+                    text: &push_text,
                     publish: None,
                 })?;
-                let (new_rec, meta) =
-                    build_record_and_meta(&rec.refmd_id, &updated, &local_doc.title, &local_norm);
+                let (new_rec, meta) = build_record_and_meta(
+                    &rec.refmd_id,
+                    &updated,
+                    &local_doc.title,
+                    &local_norm,
+                    rec.imported_attachments,
+                );
                 write_doc_meta(host, &rec.refmd_id, &meta);
                 state.records_by_outline.insert(outline_id, new_rec);
                 summary.pushed += 1;
@@ -464,28 +573,41 @@ pub fn synchronize_workspace<H: HostApi>(
             if let Some(existing_local_id) =
                 unlinked_local_by_path.remove(&(desired_folder.clone(), clean_title.clone()))
             {
+                let mut imported_map = BTreeMap::new();
+                let (final_remote, img_ok, img_err) = import_outline_images(
+                    host,
+                    client,
+                    &existing_local_id,
+                    &remote_norm,
+                    &mut imported_map,
+                );
+                summary.images_imported += img_ok;
+                summary.images_failed += img_err;
+
                 let local_full = host.document_get(&existing_local_id)?;
                 let local_norm = normalize_newlines(&local_full.text);
-                if local_norm == remote_norm || local_norm.trim().is_empty() {
-                    save_text_if_changed(host, &existing_local_id, &remote_norm)?;
+                if local_norm == final_remote || local_norm.trim().is_empty() {
+                    save_text_if_changed(host, &existing_local_id, &final_remote)?;
                     let (rec, meta) = build_record_and_meta(
                         &existing_local_id,
                         remote,
                         &clean_title,
-                        &remote_norm,
+                        &final_remote,
+                        imported_map,
                     );
                     write_doc_meta(host, &existing_local_id, &meta);
                     state.records_by_outline.insert(remote.id.clone(), rec);
                     linked_refmd_ids.insert(existing_local_id);
                     summary.pulled += 1;
                 } else {
-                    let merged = merge_three_way("", &local_norm, &remote_norm);
+                    let merged = merge_three_way("", &local_norm, &final_remote);
                     save_text_if_changed(host, &existing_local_id, &merged.text)?;
                     let (rec, meta) = build_record_and_meta(
                         &existing_local_id,
                         remote,
                         &clean_title,
-                        &remote_norm,
+                        &final_remote,
+                        imported_map,
                     );
                     write_doc_meta(host, &existing_local_id, &meta);
                     state.records_by_outline.insert(remote.id.clone(), rec);
@@ -503,8 +625,28 @@ pub fn synchronize_workspace<H: HostApi>(
                 parent: folder_id,
                 text: Some(remote_norm.clone()),
             })?;
-            let (rec, meta) =
-                build_record_and_meta(&created.document, remote, &clean_title, &remote_norm);
+
+            let mut imported_map = BTreeMap::new();
+            let (final_remote, img_ok, img_err) = import_outline_images(
+                host,
+                client,
+                &created.document,
+                &remote_norm,
+                &mut imported_map,
+            );
+            summary.images_imported += img_ok;
+            summary.images_failed += img_err;
+            if final_remote != remote_norm {
+                save_text_if_changed(host, &created.document, &final_remote)?;
+            }
+
+            let (rec, meta) = build_record_and_meta(
+                &created.document,
+                remote,
+                &clean_title,
+                &final_remote,
+                imported_map,
+            );
             write_doc_meta(host, &created.document, &meta);
             state.records_by_outline.insert(remote.id.clone(), rec);
             linked_refmd_ids.insert(created.document);
@@ -585,6 +727,7 @@ pub fn synchronize_workspace<H: HostApi>(
                 &created_remote,
                 &full.title,
                 &norm_text,
+                BTreeMap::new(),
             );
             write_doc_meta(host, &local_sum.document, &meta);
             state
@@ -656,8 +799,13 @@ fn ensure_outline_parent_chain<H: HostApi>(
             text: Some(String::new()),
         })?;
 
-        let (rec, meta) =
-            build_record_and_meta(&created_local.document, &created_remote, segment, "");
+        let (rec, meta) = build_record_and_meta(
+            &created_local.document,
+            &created_remote,
+            segment,
+            "",
+            BTreeMap::new(),
+        );
         write_doc_meta(host, &created_local.document, &meta);
         state
             .records_by_outline

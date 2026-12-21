@@ -4,8 +4,8 @@
 
 use refmd_plugin_sdk::Error;
 use refmd_plugin_sdk::host::{
-    CreateDocument, CreatedDocument, CreatedFolder, DataPlace, Document, DocumentSummary,
-    EditDocument, FetchRequest, FetchResponse, FolderSummary,
+    CreateAttachment, CreateDocument, CreatedAttachment, CreatedDocument, CreatedFolder, DataPlace,
+    Document, DocumentSummary, EditDocument, FetchRequest, FetchResponse, FolderSummary,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -25,6 +25,7 @@ pub trait HostApi {
         title: &str,
         parent: Option<&str>,
     ) -> Result<CreatedFolder, Error>;
+    fn attachment_create(&self, request: &CreateAttachment) -> Result<CreatedAttachment, Error>;
     fn data_get_raw(&self, place: &DataPlace) -> Result<Value, Error>;
     fn data_set_raw(&self, place: &DataPlace, value: &Value) -> Result<(), Error>;
     fn credential_get(&self, name: &str) -> Result<Option<String>, Error>;
@@ -131,6 +132,10 @@ impl HostApi for SdkHost {
         parent: Option<&str>,
     ) -> Result<CreatedFolder, Error> {
         refmd_plugin_sdk::host::folder_create(workspace, title, parent)
+    }
+
+    fn attachment_create(&self, request: &CreateAttachment) -> Result<CreatedAttachment, Error> {
+        refmd_plugin_sdk::host::attachment_create(request)
     }
 
     fn data_get_raw(&self, place: &DataPlace) -> Result<Value, Error> {

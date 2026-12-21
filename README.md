@@ -1,25 +1,28 @@
 # refmd-outline-plugin (`me.munenick.outline`)
 
-Outline Wiki ([getoutline.com](https://www.getoutline.com) / self-hosted Outline) collection synchronization plugin for [RefMD](https://refmd.io), compiled to a single Micro-WASI WebAssembly module (`wasm32-wasip1`).
+Workspace-scoped Outline Wiki ([getoutline.com](https://www.getoutline.com) / self-hosted Outline) collection synchronization plugin for [RefMD](https://refmd.io), compiled to a single Micro-WASI WebAssembly module (`wasm32-wasip1`).
 
 ---
 
 ## Features / 主な機能
 
-- **Collection Sync (双方向同期 & 3-way マージ)**
-  - Maps an Outline Collection (including nested `parentDocumentId` hierarchies) to a RefMD workspace folder (default: `Outline`).
+- **Workspace-Scoped Collection Sync (ワークスペース単位の双方向同期 & 3-way マージ)**
+  - Maps an Outline Collection (including nested `parentDocumentId` hierarchies) to a RefMD workspace folder (default: `Outline`, auto-created on sync).
   - Supports **Bidirectional**, **Pull only (Outline → RefMD)**, and **Push only (RefMD → Outline)** modes.
   - Concurrent non-overlapping edits on both sides merge cleanly line-by-line; overlapping edits write conflict markers (`<<<<<<< RefMD` / `>>>>>>> Outline`) locally without corrupting the live Outline document.
-  - Optional background auto-sync every 15 minutes (`auto-sync` task) and a single **Outline: Synchronize now** ribbon command.
-- **Simple Settings (シンプルな設定画面)**
+  - Optional background auto-sync every 15 minutes (`auto-sync` task) and an **Outline: Synchronize now** ribbon command.
+- **Image Import (添付画像の自動取り込み)**
+  - Downloads Outline attachments (`/api/attachments.redirect?id=...`) on pull, stores them via RefMD attachments (`attachment.create`), and restores original Outline attachment URLs when pushing text edits back.
+  - Supports both same-origin Outline storage and cross-origin object storage (S3 / R2 / MinIO, without forwarding your Outline API key).
+- **Per-Workspace Config & Device-Local Credentials**
   - Localized in **English** and **日本語**.
-  - Device-local encrypted API key storage via RefMD `credentials`.
+  - Outline URL, collection, and folder are configured per workspace; your API key stays encrypted on your device via RefMD `credentials`.
 
 ---
 
 ## Installation / インストール方法
 
-In RefMD (**Desktop** or **Web**), open **Settings → Plugins** (or **Workspace settings → Plugins**), click **Install → From URL**, and enter the GitHub Pages URL:
+In RefMD (**Desktop** or **Web**), open **Workspace settings → Plugins**, click **Install → From URL**, and enter the GitHub Pages URL:
 
 ```text
 https://munenick.github.io/refmd-outline-plugin/refmd_outline_plugin.wasm
@@ -29,19 +32,19 @@ https://munenick.github.io/refmd-outline-plugin/refmd_outline_plugin.wasm
 
 ### Required Capability Grants / 権限の付与
 
-After installing, grant the following permissions to the plugin in RefMD:
+After enabling the plugin in your workspace, grant:
 
 1. `documents:read` & `documents:write`
 2. `credentials` (to store your Outline `ol_api_...` token encrypted on your device)
 3. `notifications` (optional, for sync notifications)
-4. **Allowed Server Origin (`network:user`)**: add your Outline origin, for example:
+4. **Allowed Server Origin (`network:user`)**: add your Outline origin (and your S3/R2 storage origin if Outline redirects images to a separate domain), for example:
    - Outline Cloud: `https://app.getoutline.com`
    - Self-hosted: `https://wiki.example.com`
 
 ### Configuration / 初期設定
 
 1. Generate an API key in Outline (**Settings → API → Create API Key**).
-2. In RefMD, open the **Outline Sync** plugin settings page.
+2. In RefMD, open **Workspace settings → Outline Sync**.
 3. Enter your **Outline Server URL** and **API Key**, then click **Connect & load collections** (接続してコレクションを取得).
 4. Choose your **Target Collection**, **Workspace Folder** (default: `Outline`), and **Sync Direction**, then click **Save settings** or **Sync now**.
 
