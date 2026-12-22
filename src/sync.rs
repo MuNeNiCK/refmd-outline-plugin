@@ -36,6 +36,10 @@ pub struct SyncSummary {
     pub remaining: usize,
     #[serde(default)]
     pub failed_remote: usize,
+    #[serde(default)]
+    pub remote_total: usize,
+    #[serde(default)]
+    pub synced_total: usize,
 }
 
 pub fn is_markdown_kind(kind: &str) -> bool {
@@ -356,6 +360,9 @@ pub fn synchronize_workspace<H: HostApi>(
     for id in tree.keys() {
         all_remote_ids.insert(id.clone());
     }
+    let remote_total = all_remote_ids.len();
+    summary.remote_total = remote_total;
+    state.last_remote_total = remote_total;
 
     let all_local_docs = host.documents_list(Some(workspace))?;
     let local_by_id: BTreeMap<String, DocumentSummary> = all_local_docs
@@ -437,7 +444,7 @@ pub fn synchronize_workspace<H: HostApi>(
         host.progress_set(
             &crate::locale::t_with(lang, "progress.syncing_doc", &[("title", &remote.title)]),
             Some(idx as u64 + 1),
-            Some(active_total as u64),
+            Some(remote_total.max(active_total) as u64),
         );
         let local_doc = host.document_get(&rec.refmd_id)?;
         let local_norm = normalize_newlines(&local_doc.text);
@@ -739,6 +746,12 @@ pub fn synchronize_workspace<H: HostApi>(
             summary.remaining += new_remote_ids.len();
         } else {
             let import_total = new_remote_ids.len();
+            let already_synced_count = state
+                .records_by_outline
+                .keys()
+                .filter(|id| all_remote_ids.contains(*id))
+                .count();
+            let progress_total = remote_total.max(already_synced_count + import_total);
             for (idx, remote_id) in new_remote_ids.into_iter().enumerate() {
                 if budget_exceeded(host, started_ms) {
                     summary.remaining += import_total - idx;
@@ -772,8 +785,8 @@ pub fn synchronize_workspace<H: HostApi>(
                         "progress.importing_doc",
                         &[("title", &remote.title)],
                     ),
-                    Some(idx as u64 + 1),
-                    Some(import_total as u64),
+                    Some((already_synced_count + idx + 1) as u64),
+                    Some(progress_total as u64),
                 );
                 let desired_folder =
                     outline_target_folder_for(&remote, &remote_by_id, &tree, &target_folder);
@@ -970,6 +983,11 @@ pub fn synchronize_workspace<H: HostApi>(
         }
     }
 
+    summary.synced_total = state
+        .records_by_outline
+        .keys()
+        .filter(|id| all_remote_ids.contains(*id))
+        .count();
     state.last_sync_ms = host.time_now().unwrap_or(state.last_sync_ms);
     save_workspace_state(host, workspace, &state)?;
     host.progress_set("", None, None);

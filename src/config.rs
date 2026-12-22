@@ -287,6 +287,9 @@ pub struct WorkspaceSyncState {
     pub excluded_outline_ids: BTreeSet<String>,
     #[serde(default)]
     pub last_sync_ms: u64,
+    /// Total active Outline documents observed in the target collection during the most recent sync.
+    #[serde(default)]
+    pub last_remote_total: usize,
 }
 
 /// Loads configuration for `workspace` (if provided).

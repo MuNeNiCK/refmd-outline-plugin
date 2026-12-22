@@ -361,6 +361,7 @@ impl OutlinePlugin {
                     st.excluded_outline_ids.clear();
                     st.excluded_refmd_ids.clear();
                     st.last_sync_ms = 0;
+                    st.last_remote_total = 0;
                     save_workspace_state(host, &ws, &st)?;
                     Ok(())
                 })();
@@ -447,6 +448,28 @@ impl OutlinePlugin {
             .flatten()
             .is_some();
 
+        let (synced_count, remote_total) = draft
+            .workspace
+            .as_deref()
+            .and_then(|ws| load_workspace_state(host, ws).ok())
+            .map(|st| {
+                let col_id = draft.config.collection_id.trim();
+                let synced = st
+                    .records_by_outline
+                    .values()
+                    .filter(|r| {
+                        col_id.is_empty() || r.collection_id.is_empty() || r.collection_id == col_id
+                    })
+                    .count();
+                let total = st.last_remote_total.max(synced);
+                (synced, total)
+            })
+            .unwrap_or((0, 0));
+        let sync_percent = (synced_count * 100)
+            .checked_div(remote_total)
+            .unwrap_or(0)
+            .min(100);
+
         ViewAnswer::new(
             "settings",
             json!({
@@ -459,6 +482,10 @@ impl OutlinePlugin {
                 "auto_sync": draft.config.auto_sync,
                 "status_message": draft.status_message,
                 "status_kind": draft.status_kind,
+                "has_sync_status": remote_total > 0,
+                "synced_count": synced_count,
+                "remote_total": remote_total,
+                "sync_percent": sync_percent,
             }),
         )
         .to_value()
@@ -523,6 +550,8 @@ impl OutlinePlugin {
             self.lang(),
             "notify.sync_done",
             &[
+                ("synced_total", &summary.synced_total.to_string()),
+                ("remote_total", &summary.remote_total.to_string()),
                 ("pulled", &summary.pulled.to_string()),
                 ("pushed", &summary.pushed.to_string()),
                 ("created_local", &summary.created_local.to_string()),
@@ -1802,13 +1831,26 @@ mod tests {
         let first = synchronize_workspace(&host, &client, "ws1", &cfg, "en").unwrap();
         assert!(first.created_local >= 1);
         assert!(first.remaining >= 1);
+        assert_eq!(first.remote_total, 4);
+        assert_eq!(first.synced_total, first.created_local);
         assert_eq!(first.created_local + first.remaining, 4);
 
-        // Second sync resumes from checkpointed state and imports all remaining nested docs.
+        // Second sync resumes from checkpointed state and imports all remaining nested docs,
+        // reporting continuous overall progress (e.g. 3/4, 4/4) instead of resetting to 1/2.
+        host.state.borrow_mut().progress_updates.clear();
         host.state.borrow_mut().clock_step_ms = 1_000;
         let second = synchronize_workspace(&host, &client, "ws1", &cfg, "en").unwrap();
         assert_eq!(second.remaining, 0);
+        assert_eq!(second.remote_total, 4);
+        assert_eq!(second.synced_total, 4);
         assert_eq!(first.created_local + second.created_local, 4);
+        assert!(
+            host.state
+                .borrow()
+                .progress_updates
+                .iter()
+                .any(|(_, cur, tot)| *cur == Some(4) && *tot == Some(4))
+        );
 
         let listed = host.documents_list(Some("ws1")).unwrap();
         assert_eq!(listed.len(), 4);
