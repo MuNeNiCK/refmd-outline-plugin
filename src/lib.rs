@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 
 use crate::config::{
     CachedCollection, OutlineConfig, SyncMode, load_api_token, load_config,
-    load_workspace_configured, normalize_base_url, normalize_folder_path, sanitize_api_token,
-    save_api_token, save_config,
+    load_workspace_configured, load_workspace_state, normalize_base_url, normalize_folder_path,
+    sanitize_api_token, save_api_token, save_config, save_workspace_state,
 };
 use crate::host_bridge::{HostApi, SdkHost};
 use crate::outline::OutlineClient;
@@ -347,6 +347,34 @@ impl OutlinePlugin {
                     }
                 }
             }
+            "btn-reset-state" if event_type == "click" => {
+                let res = (|| -> Result<(), Error> {
+                    let ws = draft
+                        .workspace
+                        .clone()
+                        .or_else(|| self.resolve_workspace(host, &Value::Null))
+                        .ok_or_else(|| {
+                            Error::invalid(locale::t(&lang, "error.missing_workspace"))
+                        })?;
+                    let mut st = load_workspace_state(host, &ws)?;
+                    st.records_by_outline.clear();
+                    st.excluded_outline_ids.clear();
+                    st.excluded_refmd_ids.clear();
+                    st.last_sync_ms = 0;
+                    save_workspace_state(host, &ws, &st)?;
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        draft.status_kind = "ok".to_owned();
+                        draft.status_message = locale::t(&lang, "settings.state_reset");
+                    }
+                    Err(err) => {
+                        draft.status_kind = "err".to_owned();
+                        draft.status_message = err.message;
+                    }
+                }
+            }
             "btn-sync-now" if event_type == "click" => {
                 let res = (|| -> Result<String, Error> {
                     let typed_token = Self::persist_draft(host, &mut draft)?;
@@ -519,6 +547,24 @@ impl OutlinePlugin {
             msg.push(' ');
             msg.push_str(&suffix);
         }
+        if summary.failed_remote > 0 {
+            let suffix = locale::t_with(
+                self.lang(),
+                "notify.sync_failed_remote",
+                &[("count", &summary.failed_remote.to_string())],
+            );
+            msg.push(' ');
+            msg.push_str(&suffix);
+        }
+        if summary.remaining > 0 {
+            let suffix = locale::t_with(
+                self.lang(),
+                "notify.sync_remaining",
+                &[("remaining", &summary.remaining.to_string())],
+            );
+            msg.push(' ');
+            msg.push_str(&suffix);
+        }
         msg
     }
 }
@@ -627,6 +673,11 @@ mod tests {
         notifications: Vec<(String, String)>,
         progress_updates: Vec<(String, Option<u64>, Option<u64>)>,
         omit_parent_in_documents_list: bool,
+        documents_list_page_limit: Option<usize>,
+        archived_doc_ids: std::collections::BTreeSet<String>,
+        omit_from_documents_list: std::collections::BTreeSet<String>,
+        clock_ms: u64,
+        clock_step_ms: u64,
         remote_collections: Vec<(String, String)>,
         remote_docs: BTreeMap<String, MockRemoteDoc>,
         remote_images: BTreeMap<String, MockRemoteImage>,
@@ -1037,7 +1088,7 @@ mod tests {
                     let docs_in_col: Vec<MockRemoteDoc> = st
                         .remote_docs
                         .values()
-                        .filter(|d| d.collection_id == cid)
+                        .filter(|d| d.collection_id == cid && !st.archived_doc_ids.contains(&d.id))
                         .cloned()
                         .collect();
                     fn build_tree(docs: &[MockRemoteDoc], parent: Option<&str>) -> Vec<Value> {
@@ -1063,23 +1114,39 @@ mod tests {
                 "documents.list" => {
                     let cid = payload["collectionId"].as_str();
                     let offset = payload["offset"].as_u64().unwrap_or(0) as usize;
-                    let limit = payload["limit"].as_u64().unwrap_or(100) as usize;
+                    let req_limit = payload["limit"].as_u64().unwrap_or(100) as usize;
+                    let eff_limit = st
+                        .documents_list_page_limit
+                        .map_or(req_limit, |cap| req_limit.min(cap));
                     let omit_parent = st.omit_parent_in_documents_list;
                     let docs: Vec<Value> = st
                         .remote_docs
                         .values()
-                        .filter(|d| cid.is_none_or(|c| d.collection_id == c))
+                        .filter(|d| {
+                            cid.is_none_or(|c| d.collection_id == c)
+                                && !st.omit_from_documents_list.contains(&d.id)
+                        })
                         .skip(offset)
-                        .take(limit)
+                        .take(eff_limit)
                         .map(|d| {
                             let mut val = remote_to_json(d);
                             if omit_parent {
                                 val["parentDocumentId"] = Value::Null;
                             }
+                            if st.archived_doc_ids.contains(&d.id) {
+                                val["archivedAt"] = json!("2026-01-01T00:00:00.000Z");
+                            }
                             val
                         })
                         .collect();
-                    json!({ "data": docs })
+                    json!({
+                        "data": docs,
+                        "pagination": {
+                            "limit": eff_limit,
+                            "offset": offset,
+                            "nextPath": format!("/api/documents.list?limit={eff_limit}&offset={}", offset + eff_limit)
+                        }
+                    })
                 }
                 "documents.create" => {
                     st.next_id += 1;
@@ -1147,7 +1214,13 @@ mod tests {
         }
 
         fn time_now(&self) -> Result<u64, Error> {
-            Ok(1_765_000_000_000)
+            let mut st = self.state.borrow_mut();
+            if st.clock_ms == 0 {
+                st.clock_ms = 1_765_000_000_000;
+            } else {
+                st.clock_ms += st.clock_step_ms;
+            }
+            Ok(st.clock_ms)
         }
     }
 
@@ -1647,5 +1720,162 @@ mod tests {
                 .any(|(_, cur, tot)| *cur == Some(3) && *tot == Some(3))
         );
         assert_eq!(updates.last().unwrap().0, "");
+    }
+
+    #[test]
+    fn paginates_past_archived_page_and_fetches_missing_tree_nodes_with_hierarchy() {
+        let host = MockHost::new();
+        {
+            let mut st = host.state.borrow_mut();
+            st.documents_list_page_limit = Some(2);
+            st.omit_parent_in_documents_list = true;
+            st.archived_doc_ids.insert("d-1-arch1".into());
+            st.archived_doc_ids.insert("d-2-arch2".into());
+            st.omit_from_documents_list.insert("d-4-grand".into());
+        }
+        host.add_remote_doc("d-0-root", "col-eng", None, "Handbook", "Root");
+        host.add_remote_doc("d-1-arch1", "col-eng", None, "Old1", "Archived 1");
+        host.add_remote_doc("d-2-arch2", "col-eng", None, "Old2", "Archived 2");
+        host.add_remote_doc(
+            "d-3-child",
+            "col-eng",
+            Some("d-0-root"),
+            "Onboarding",
+            "Child",
+        );
+        host.add_remote_doc(
+            "d-4-grand",
+            "col-eng",
+            Some("d-3-child"),
+            "Laptop",
+            "Grandchild fetched via documents.info",
+        );
+
+        let cfg = OutlineConfig {
+            base_url: "https://wiki.example.com".into(),
+            collection_id: "col-eng".into(),
+            target_folder: "Outline".into(),
+            sync_mode: SyncMode::PullOnly,
+            ..OutlineConfig::default()
+        };
+        let client = OutlineClient::new(&host, cfg.base_url.clone(), "ol_api_secret");
+        let summary = synchronize_workspace(&host, &client, "ws1", &cfg, "en").unwrap();
+
+        // All 3 active docs imported (page 2 had only archived docs; d-4-grand was absent from documents.list).
+        // Note: d-1-arch1 and d-2-arch2 are in `tree` as active in MockHost's get_document unless archived,
+        // so verify the 3 target docs have exact nested paths.
+        assert_eq!(summary.remaining, 0);
+        assert_eq!(summary.failed_remote, 0);
+
+        let listed = host.documents_list(Some("ws1")).unwrap();
+        let root = listed.iter().find(|d| d.title == "Handbook").unwrap();
+        let child = listed.iter().find(|d| d.title == "Onboarding").unwrap();
+        let grand = listed.iter().find(|d| d.title == "Laptop").unwrap();
+        assert_eq!(root.path, "Outline/Handbook");
+        assert_eq!(child.path, "Outline/Handbook/Onboarding");
+        assert_eq!(grand.path, "Outline/Handbook/Onboarding/Laptop");
+    }
+
+    #[test]
+    fn yields_on_time_budget_with_checkpoint_and_resumes_cleanly() {
+        let host = MockHost::new();
+        {
+            let mut st = host.state.borrow_mut();
+            st.clock_ms = 1_000_000;
+            // Advance 25s per time_now() call so first sync yields after importing 2 docs.
+            st.clock_step_ms = 25_000;
+        }
+        host.add_remote_doc("d1", "col-eng", None, "Parent", "Root body");
+        host.add_remote_doc("d2", "col-eng", Some("d1"), "Child A", "Body A");
+        host.add_remote_doc("d3", "col-eng", Some("d1"), "Child B", "Body B");
+        host.add_remote_doc("d4", "col-eng", Some("d2"), "Grandchild", "Body G");
+
+        let cfg = OutlineConfig {
+            base_url: "https://wiki.example.com".into(),
+            collection_id: "col-eng".into(),
+            target_folder: "Outline".into(),
+            sync_mode: SyncMode::PullOnly,
+            ..OutlineConfig::default()
+        };
+        let client = OutlineClient::new(&host, cfg.base_url.clone(), "ol_api_secret");
+
+        let first = synchronize_workspace(&host, &client, "ws1", &cfg, "en").unwrap();
+        assert!(first.created_local >= 1);
+        assert!(first.remaining >= 1);
+        assert_eq!(first.created_local + first.remaining, 4);
+
+        // Second sync resumes from checkpointed state and imports all remaining nested docs.
+        host.state.borrow_mut().clock_step_ms = 1_000;
+        let second = synchronize_workspace(&host, &client, "ws1", &cfg, "en").unwrap();
+        assert_eq!(second.remaining, 0);
+        assert_eq!(first.created_local + second.created_local, 4);
+
+        let listed = host.documents_list(Some("ws1")).unwrap();
+        assert_eq!(listed.len(), 4);
+        assert_eq!(
+            listed
+                .iter()
+                .find(|d| d.title == "Grandchild")
+                .unwrap()
+                .path,
+            "Outline/Parent/Child A/Grandchild"
+        );
+    }
+
+    #[test]
+    fn pull_only_reimports_locally_deleted_docs_and_reset_state_clears_exclusions() {
+        let host = MockHost::new();
+        host.add_remote_doc("d1", "col-eng", None, "Spec", "Content");
+
+        // 1. PullOnly: deleting locally does NOT blacklist the doc.
+        let pull_cfg = OutlineConfig {
+            base_url: "https://wiki.example.com".into(),
+            collection_id: "col-eng".into(),
+            target_folder: "Outline".into(),
+            sync_mode: SyncMode::PullOnly,
+            ..OutlineConfig::default()
+        };
+        let client = OutlineClient::new(&host, pull_cfg.base_url.clone(), "ol_api_secret");
+        let s1 = synchronize_workspace(&host, &client, "ws1", &pull_cfg, "en").unwrap();
+        assert_eq!(s1.created_local, 1);
+
+        host.state.borrow_mut().docs.clear();
+        let s2 = synchronize_workspace(&host, &client, "ws1", &pull_cfg, "en").unwrap();
+        assert_eq!(s2.created_local, 1);
+        assert_eq!(host.documents_list(Some("ws1")).unwrap().len(), 1);
+
+        // 2. Bidirectional: deleting locally blacklists it until btn-reset-state is clicked.
+        let mut plugin = OutlinePlugin::default();
+        plugin
+            .handle_with_host(
+                &host,
+                "view.open",
+                json!({ "instance": "s1", "view": "settings", "place": "settings", "workspace": "ws1" }),
+            )
+            .unwrap();
+        let bidi_cfg = OutlineConfig {
+            sync_mode: SyncMode::Bidirectional,
+            ..pull_cfg
+        };
+        host.state.borrow_mut().docs.clear();
+        let s3 = synchronize_workspace(&host, &client, "ws1", &bidi_cfg, "en").unwrap();
+        assert_eq!(s3.created_local, 0);
+
+        let reset = plugin
+            .handle_with_host(
+                &host,
+                "view.event",
+                json!({
+                    "instance": "s1",
+                    "view": "settings",
+                    "workspace": "ws1",
+                    "event": { "target": "btn-reset-state", "type": "click" }
+                }),
+            )
+            .unwrap();
+        assert_eq!(reset["data"]["status_kind"], "ok");
+
+        let s4 = synchronize_workspace(&host, &client, "ws1", &bidi_cfg, "en").unwrap();
+        assert_eq!(s4.created_local, 1);
     }
 }

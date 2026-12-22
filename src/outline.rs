@@ -15,7 +15,7 @@ use crate::config::extract_origin;
 use crate::host_bridge::HostApi;
 
 const PAGE_LIMIT: usize = 100;
-const MAX_PAGES: usize = 50;
+const MAX_PAGES: usize = 200;
 const MAX_REDIRECT_HOPS: usize = 4;
 const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
@@ -36,6 +36,18 @@ pub struct OutlineCollection {
 pub struct OutlineTreeEntry {
     pub parent_id: Option<String>,
     pub title: String,
+    pub depth: usize,
+}
+
+/// Snapshot of an Outline collection combining `collections.documents` (authoritative
+/// parent-child hierarchy) and paginated `documents.list` (document contents).
+/// Tree nodes absent from `documents.list` are returned in `missing_tree_ids` so
+/// the sync engine can fetch them lazily via `documents.info` within its time budget.
+#[derive(Clone, Debug, Default)]
+pub struct CollectionSnapshot {
+    pub docs: BTreeMap<String, OutlineDocument>,
+    pub tree: BTreeMap<String, OutlineTreeEntry>,
+    pub missing_tree_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,7 +274,15 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
             self.post_rpc("collections.documents", &json!({ "id": collection_id }))?;
         let mut entries = BTreeMap::new();
         if let Some(roots) = resp["data"].as_array() {
-            collect_tree_nodes(roots, None, &mut entries);
+            collect_tree_nodes(roots, None, 0, &mut entries);
+        } else if let Some(obj) = resp["data"].as_object()
+            && let Some(children) = obj.get("children").and_then(Value::as_array)
+        {
+            if obj.get("id").and_then(Value::as_str).is_some() {
+                collect_tree_nodes(std::slice::from_ref(&resp["data"]), None, 0, &mut entries);
+            } else {
+                collect_tree_nodes(children, None, 0, &mut entries);
+            }
         }
         Ok(entries)
     }
@@ -276,13 +296,13 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
 
     /// Lists all active (non-archived, non-deleted) documents in a collection,
     /// combining `collections.documents` (authoritative parent-child tree) with
-    /// paginated `documents.list` (and `documents.info` for any tree node missing
-    /// from the flat listing).
+    /// paginated `documents.list`. Any tree node absent from `documents.list`
+    /// is returned in `missing_tree_ids` for lazy `documents.info` fetching.
     pub fn list_collection_documents(
         &self,
         collection_id: &str,
-    ) -> Result<(Vec<OutlineDocument>, BTreeMap<String, OutlineTreeEntry>), Error> {
-        let tree = self.list_collection_tree(collection_id).unwrap_or_default();
+    ) -> Result<CollectionSnapshot, Error> {
+        let tree = self.list_collection_tree(collection_id)?;
 
         let mut by_id: BTreeMap<String, OutlineDocument> = BTreeMap::new();
         let mut offset = 0usize;
@@ -294,8 +314,8 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
                     "collectionId": collection_id,
                     "limit": PAGE_LIMIT,
                     "offset": offset,
-                    "sort": "updatedAt",
-                    "direction": "DESC",
+                    "sort": "createdAt",
+                    "direction": "ASC",
                 }),
             )?;
             let Some(items) = resp["data"].as_array() else {
@@ -305,14 +325,11 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
             if count == 0 {
                 break;
             }
-            let mut added_any = false;
             for item in items {
                 if let Some(doc) = OutlineDocument::from_api_json(item)
                     && doc.is_active()
-                    && !by_id.contains_key(&doc.id)
                 {
-                    by_id.insert(doc.id.clone(), doc);
-                    added_any = true;
+                    by_id.entry(doc.id.clone()).or_insert(doc);
                 }
             }
             let page_limit = resp["pagination"]["limit"]
@@ -320,36 +337,31 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
                 .map(|v| v as usize)
                 .filter(|&v| v > 0)
                 .unwrap_or(PAGE_LIMIT);
-            let has_next_path = resp["pagination"]["nextPath"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty());
-            if !added_any || (count < page_limit && !has_next_path) {
+            if count < page_limit {
                 break;
             }
             offset += count;
         }
 
         // Overlay authoritative parent relationships from `collections.documents`
-        // and fetch any tree node that `documents.list` did not return.
+        // (including root moves where `entry.parent_id` is `None`) and record any
+        // tree node missing from `documents.list` for lazy fetching.
+        let mut missing: Vec<(usize, String)> = Vec::new();
         for (doc_id, entry) in &tree {
             if let Some(doc) = by_id.get_mut(doc_id) {
-                if entry.parent_id.is_some() {
-                    doc.parent_document_id = entry.parent_id.clone();
-                }
-            } else if let Ok(mut fetched) = self.get_document(doc_id)
-                && fetched.is_active()
-            {
-                if entry.parent_id.is_some() {
-                    fetched.parent_document_id = entry.parent_id.clone();
-                }
-                if fetched.collection_id.is_none() {
-                    fetched.collection_id = Some(collection_id.to_owned());
-                }
-                by_id.insert(fetched.id.clone(), fetched);
+                doc.parent_document_id = entry.parent_id.clone();
+            } else {
+                missing.push((entry.depth, doc_id.clone()));
             }
         }
+        missing.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let missing_tree_ids = missing.into_iter().map(|(_, id)| id).collect();
 
-        Ok((by_id.into_values().collect(), tree))
+        Ok(CollectionSnapshot {
+            docs: by_id,
+            tree,
+            missing_tree_ids,
+        })
     }
 
     /// Creates a new document in Outline via `POST /api/documents.create`.
@@ -472,6 +484,7 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
 fn collect_tree_nodes(
     nodes: &[Value],
     parent_id: Option<&str>,
+    depth: usize,
     out: &mut BTreeMap<String, OutlineTreeEntry>,
 ) {
     for node in nodes {
@@ -484,10 +497,11 @@ fn collect_tree_nodes(
             OutlineTreeEntry {
                 parent_id: parent_id.map(str::to_owned),
                 title,
+                depth,
             },
         );
         if let Some(children) = node["children"].as_array() {
-            collect_tree_nodes(children, Some(id), out);
+            collect_tree_nodes(children, Some(id), depth + 1, out);
         }
     }
 }
