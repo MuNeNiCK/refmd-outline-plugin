@@ -10,7 +10,7 @@ use crate::config::{
     DocumentLinkMeta, OutlineConfig, SyncMode, SyncedDocRecord, WorkspaceSyncState,
     load_workspace_state, normalize_folder_path, save_workspace_state,
 };
-use crate::host_bridge::{HostApi, data_set, save_text_if_changed};
+use crate::host_bridge::{HostApi, data_get, data_set, save_text_if_changed};
 use crate::images::{
     import_outline_images, localize_known_outline_images, restore_outline_image_urls,
 };
@@ -19,8 +19,10 @@ use crate::outline::{
     CreateOutlineDoc, OutlineClient, OutlineDocument, OutlineTreeEntry, UpdateOutlineDoc,
 };
 
-const SYNC_TIME_BUDGET_MS: u64 = 40_000;
-const CHECKPOINT_INTERVAL: usize = 5;
+/// Soft wall-clock budget per sync invocation (25 minutes, safely below RefMD's
+/// 30-minute `MAX_PROGRESS_DEADLINE` for progress-reporting plugin requests).
+const SYNC_TIME_BUDGET_MS: u64 = 25 * 60_000;
+const CHECKPOINT_INTERVAL: usize = 25;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncSummary {
@@ -303,7 +305,10 @@ fn build_record_and_meta(
         last_updated_at: remote.updated_at.clone(),
         base_title: synced_title.to_owned(),
         base_hash: hash.clone(),
-        base_text: snap.clone(),
+        // `base_text` is persisted per-document in `DocumentLinkMeta` rather than
+        // duplicated into `WorkspaceSyncState`, keeping workspace checkpoints tiny
+        // and fast even for collections with hundreds of documents.
+        base_text: None,
         imported_attachments,
     };
 
@@ -591,7 +596,16 @@ pub fn synchronize_workspace<H: HostApi>(
                 summary.images_imported += img_ok;
                 summary.images_failed += img_err;
 
-                let base = rec.base_text.as_deref().unwrap_or("");
+                let base_owned = rec.base_text.clone().or_else(|| {
+                    data_get::<H, DocumentLinkMeta>(
+                        host,
+                        &DataPlace::Document(rec.refmd_id.clone()),
+                    )
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.base_text)
+                });
+                let base = base_owned.as_deref().unwrap_or("");
                 let merged = merge_three_way(base, &local_norm, &final_remote);
                 let chosen_title = if remote.title != rec.base_title {
                     sanitize_title_segment(&remote.title)
