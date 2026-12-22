@@ -120,7 +120,7 @@
       <div class="outline-progress-box">
         <div class="outline-label-row">
           <span class="outline-label">{{ t("settings.migration_status") }}</span>
-          <span class="outline-badge {% if synced_count >= remote_total %}active{% endif %}">
+          <span class="outline-badge {% if synced_count >= remote_total and not continuing and remaining_images == 0 %}active{% endif %}">
             {{ synced_count }} / {{ remote_total }} ({{ sync_percent }}%)
           </span>
         </div>

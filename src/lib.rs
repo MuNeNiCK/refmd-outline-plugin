@@ -14,13 +14,13 @@ use refmd_sdk::{Error, Plugin, view_key};
 use serde_json::{Value, json};
 
 use crate::config::{
-    CachedCollection, OutlineConfig, SyncMode, load_api_token, load_config,
-    load_workspace_configured, load_workspace_state, normalize_base_url, normalize_folder_path,
-    sanitize_api_token, save_api_token, save_config, save_workspace_state,
+    CachedCollection, OutlineConfig, SyncMode, list_configured_workspaces, load_api_token,
+    load_config, load_workspace_configured, load_workspace_state, normalize_base_url,
+    normalize_folder_path, sanitize_api_token, save_api_token, save_config, save_workspace_state,
 };
 use crate::host_bridge::{HostApi, SdkHost};
 use crate::outline::{CollectionSnapshot, OutlineClient};
-use crate::sync::{synchronize_workspace, synchronize_workspace_with_cache};
+use crate::sync::{synchronize_workspace_with_cache, synchronize_workspace_with_options};
 
 refmd_sdk::manifest!(include_str!("../manifest.json"));
 
@@ -47,6 +47,9 @@ struct SettingsDraft {
     status_kind: String,
     continuing: bool,
     continue_until_ms: u64,
+    synced_count: usize,
+    remote_total: usize,
+    remaining_images: usize,
 }
 
 #[derive(Default)]
@@ -59,6 +62,7 @@ pub struct OutlinePlugin {
     /// or rescan all already-synced documents from the beginning.
     cached_snapshot: Option<(String, String, CollectionSnapshot)>,
     command_continuing: bool,
+    stop_requested: bool,
 }
 
 impl Plugin for OutlinePlugin {
@@ -98,6 +102,9 @@ impl OutlinePlugin {
             "view.close" => {
                 let key = view_key(&params);
                 self.settings_views.remove(&key);
+                if !self.command_continuing && !self.settings_views.values().any(|d| d.continuing) {
+                    self.cached_snapshot = None;
+                }
                 Ok(Value::Null)
             }
             "task.run" if params["task"] == "auto-sync" => self.handle_auto_sync_task(host),
@@ -154,6 +161,14 @@ impl OutlinePlugin {
             return Err(Error::new("not_found", cmd));
         }
 
+        if self.stop_requested && self.command_continuing {
+            self.stop_requested = false;
+            self.command_continuing = false;
+            self.cached_snapshot = None;
+            return Ok(Value::Null);
+        }
+        self.stop_requested = false;
+
         let ws = self
             .resolve_workspace(host, params)
             .ok_or_else(|| Error::invalid(locale::t(self.lang(), "error.missing_workspace")))?;
@@ -182,12 +197,13 @@ impl OutlinePlugin {
                 return Err(err);
             }
         };
-        if summary.has_more() {
+        if summary.should_continue() {
             self.command_continuing = true;
             if let Some(snap) = cache {
                 self.cached_snapshot = Some((ws, cfg.collection_id, snap));
             }
-            return Ok(json!({ "continue": true, "delay_ms": 100 }));
+            let delay_ms = summary.continue_delay_ms.max(100);
+            return Ok(json!({ "continue": true, "delay_ms": delay_ms }));
         }
         self.command_continuing = false;
         self.cached_snapshot = None;
@@ -227,10 +243,14 @@ impl OutlinePlugin {
             let workspace = self.resolve_workspace(host, params);
             let cfg = load_config(host, workspace.as_deref())?;
             let saved_base_url = cfg.base_url.clone();
+            let (synced_count, remote_total) =
+                Self::load_status_counts(host, workspace.as_deref(), &cfg.collection_id);
             let draft = SettingsDraft {
                 workspace,
                 config: cfg,
                 saved_base_url,
+                synced_count,
+                remote_total,
                 ..SettingsDraft::default()
             };
             self.settings_views.insert(key.clone(), draft);
@@ -422,7 +442,12 @@ impl OutlinePlugin {
                     Ok(()) => {
                         draft.continuing = false;
                         draft.continue_until_ms = 0;
-                        self.command_continuing = false;
+                        draft.synced_count = 0;
+                        draft.remote_total = 0;
+                        draft.remaining_images = 0;
+                        if self.command_continuing {
+                            self.stop_requested = true;
+                        }
                         self.cached_snapshot = None;
                         draft.status_kind = "ok".to_owned();
                         draft.status_message = locale::t(&lang, "settings.state_reset");
@@ -436,12 +461,15 @@ impl OutlinePlugin {
             "btn-stop-sync" if event_type == "click" => {
                 draft.continuing = false;
                 draft.continue_until_ms = 0;
-                self.command_continuing = false;
+                if self.command_continuing {
+                    self.stop_requested = true;
+                }
                 self.cached_snapshot = None;
                 draft.status_kind = "ok".to_owned();
                 draft.status_message = locale::t(&lang, "settings.sync_stopped");
             }
             "btn-sync-now" if event_type == "click" => {
+                self.stop_requested = false;
                 self.run_settings_sync_chunk(host, &mut draft, &lang, false);
             }
             "sync-continue" if event_type == "end" && draft.continuing => {
@@ -451,7 +479,7 @@ impl OutlinePlugin {
                 if let Err(err) = Self::persist_draft(host, &mut draft) {
                     draft.status_kind = "err".to_owned();
                     draft.status_message = err.message;
-                } else {
+                } else if !draft.continuing {
                     draft.status_kind.clear();
                     draft.status_message.clear();
                 }
@@ -496,9 +524,19 @@ impl OutlinePlugin {
         match res {
             Ok(summary) => {
                 let msg = self.format_sync_summary(&summary);
-                if summary.has_more() {
+                draft.synced_count = summary.synced_total;
+                draft.remote_total = summary.remote_total.max(summary.synced_total);
+                draft.remaining_images = summary.remaining_images;
+                if summary.should_continue() {
                     draft.continuing = true;
-                    draft.continue_until_ms = host.time_now().unwrap_or(0).saturating_add(500);
+                    let delay_ms = summary.continue_delay_ms.max(500);
+                    // Strictly monotonic `until` so RefMD's `fired_timers` set
+                    // never collides with the previous chunk's timer key.
+                    draft.continue_until_ms = host
+                        .time_now()
+                        .unwrap_or(0)
+                        .saturating_add(delay_ms)
+                        .max(draft.continue_until_ms.saturating_add(1));
                     if let Some(snap) = cache {
                         self.cached_snapshot =
                             Some((resolved_ws, draft.config.collection_id.clone(), snap));
@@ -509,7 +547,11 @@ impl OutlinePlugin {
                     self.cached_snapshot = None;
                     self.notify_best_effort(host, &msg);
                 }
-                draft.status_kind = "ok".to_owned();
+                draft.status_kind = if summary.paused_for_permission {
+                    "err".to_owned()
+                } else {
+                    "ok".to_owned()
+                };
                 draft.status_message = msg;
             }
             Err(err) => {
@@ -520,6 +562,29 @@ impl OutlinePlugin {
                 draft.status_message = err.message;
             }
         }
+    }
+
+    fn load_status_counts<H: HostApi>(
+        host: &H,
+        workspace: Option<&str>,
+        collection_id: &str,
+    ) -> (usize, usize) {
+        workspace
+            .filter(|s| !s.is_empty())
+            .and_then(|ws| load_workspace_state(host, ws).ok())
+            .map(|st| {
+                let col_id = collection_id.trim();
+                let synced = st
+                    .records_by_outline
+                    .values()
+                    .filter(|r| {
+                        col_id.is_empty() || r.collection_id.is_empty() || r.collection_id == col_id
+                    })
+                    .count();
+                let total = st.last_remote_total.max(synced);
+                (synced, total)
+            })
+            .unwrap_or((0, 0))
     }
 
     fn run_connect_and_load_collections<H: HostApi>(
@@ -549,23 +614,8 @@ impl OutlinePlugin {
             .flatten()
             .is_some();
 
-        let (synced_count, remote_total) = draft
-            .workspace
-            .as_deref()
-            .and_then(|ws| load_workspace_state(host, ws).ok())
-            .map(|st| {
-                let col_id = draft.config.collection_id.trim();
-                let synced = st
-                    .records_by_outline
-                    .values()
-                    .filter(|r| {
-                        col_id.is_empty() || r.collection_id.is_empty() || r.collection_id == col_id
-                    })
-                    .count();
-                let total = st.last_remote_total.max(synced);
-                (synced, total)
-            })
-            .unwrap_or((0, 0));
+        let synced_count = draft.synced_count;
+        let remote_total = draft.remote_total.max(synced_count);
         let sync_percent = (synced_count * 100)
             .checked_div(remote_total)
             .unwrap_or(0)
@@ -586,6 +636,7 @@ impl OutlinePlugin {
                 "has_sync_status": remote_total > 0,
                 "synced_count": synced_count,
                 "remote_total": remote_total,
+                "remaining_images": draft.remaining_images,
                 "sync_percent": sync_percent,
                 "continuing": draft.continuing,
                 "continue_until_ms": draft.continue_until_ms,
@@ -595,27 +646,29 @@ impl OutlinePlugin {
     }
 
     fn handle_auto_sync_task<H: HostApi>(&self, host: &H) -> Result<Value, Error> {
-        let mut workspaces = std::collections::BTreeSet::new();
-        if let Ok(docs) = host.documents_list(None) {
-            for d in docs {
-                if !d.workspace.is_empty() {
-                    workspaces.insert(d.workspace);
-                }
-            }
+        // Never race with an active manual continuation sync.
+        if self.command_continuing || self.settings_views.values().any(|d| d.continuing) {
+            return Ok(Value::Null);
         }
-        if let Ok(folders) = host.folders_list(None) {
-            for f in folders {
-                if !f.workspace.is_empty() {
-                    workspaces.insert(f.workspace);
-                }
-            }
-        }
+
+        let mut workspaces: std::collections::BTreeSet<String> =
+            list_configured_workspaces(host).into_iter().collect();
         if let Some(active) = self.active_workspace.as_ref().filter(|s| !s.is_empty()) {
             workspaces.insert(active.clone());
         }
 
+        const AUTO_SYNC_TOTAL_BUDGET_MS: u64 = 15_000;
+        let started_ms = host.time_now().unwrap_or(0);
+
         for ws in workspaces {
-            // Only auto-sync workspaces explicitly configured for Outline.
+            let elapsed = host
+                .time_now()
+                .unwrap_or(started_ms)
+                .saturating_sub(started_ms);
+            if started_ms > 0 && elapsed >= AUTO_SYNC_TOTAL_BUDGET_MS {
+                break;
+            }
+            let remaining_budget = AUTO_SYNC_TOTAL_BUDGET_MS.saturating_sub(elapsed).max(1_000);
             let Ok(Some(cfg)) = load_workspace_configured(host, &ws) else {
                 continue;
             };
@@ -626,8 +679,17 @@ impl OutlinePlugin {
                 continue;
             };
             let client = OutlineClient::new(host, cfg.base_url.clone(), token);
-            if let Ok(summary) = synchronize_workspace(host, &client, &ws, &cfg, self.lang())
-                && summary.conflicts > 0
+            let mut cache = None;
+            if let Ok(summary) = synchronize_workspace_with_options(
+                host,
+                &client,
+                &ws,
+                &cfg,
+                self.lang(),
+                &mut cache,
+                false,
+                remaining_budget,
+            ) && summary.conflicts > 0
             {
                 let msg = locale::t_with(
                     self.lang(),
@@ -642,13 +704,6 @@ impl OutlinePlugin {
     }
 
     fn format_sync_summary(&self, summary: &sync::SyncSummary) -> String {
-        if summary.conflicts > 0 {
-            return locale::t_with(
-                self.lang(),
-                "notify.sync_conflicts",
-                &[("conflicts", &summary.conflicts.to_string())],
-            );
-        }
         let mut msg = locale::t_with(
             self.lang(),
             "notify.sync_done",
@@ -661,6 +716,15 @@ impl OutlinePlugin {
                 ("created_remote", &summary.created_remote.to_string()),
             ],
         );
+        if summary.conflicts > 0 {
+            let suffix = locale::t_with(
+                self.lang(),
+                "notify.sync_conflicts",
+                &[("conflicts", &summary.conflicts.to_string())],
+            );
+            msg.push(' ');
+            msg.push_str(&suffix);
+        }
         if summary.images_imported > 0 {
             let suffix = locale::t_with(
                 self.lang(),
@@ -675,6 +739,21 @@ impl OutlinePlugin {
                 self.lang(),
                 "notify.images_failed",
                 &[("count", &summary.images_failed.to_string())],
+            );
+            msg.push(' ');
+            msg.push_str(&suffix);
+        }
+        if !summary.denied_origins.is_empty() {
+            let origins = summary
+                .denied_origins
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let suffix = locale::t_with(
+                self.lang(),
+                "notify.sync_denied_origins",
+                &[("origins", &origins)],
             );
             msg.push(' ');
             msg.push_str(&suffix);
@@ -697,7 +776,7 @@ impl OutlinePlugin {
             msg.push(' ');
             msg.push_str(&suffix);
         }
-        if summary.remaining_images > 0 {
+        if summary.remaining_images > 0 && !summary.paused_for_permission {
             let suffix = locale::t_with(
                 self.lang(),
                 "notify.sync_remaining_images",
@@ -762,6 +841,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::sync::synchronize_workspace;
 
     #[derive(Clone, Debug)]
     struct MockLocalDoc {
@@ -810,6 +890,8 @@ mod tests {
         credentials: BTreeMap<String, String>,
         deny_credentials: bool,
         deny_network: bool,
+        deny_redirect_origin: bool,
+        rate_limit_images_remaining: usize,
         settings: Value,
         notifications: Vec<(String, String)>,
         progress_updates: Vec<(String, Option<u64>, Option<u64>)>,
@@ -1135,6 +1217,9 @@ mod tests {
                 .get(&request.url)
                 .cloned()
             {
+                if self.state.borrow().deny_redirect_origin {
+                    return Err(Error::new("denied", "network:user denied for redirect"));
+                }
                 if request.headers.contains_key("Authorization") {
                     self.state.borrow_mut().auth_header_leaked = true;
                 }
@@ -1167,6 +1252,14 @@ mod tests {
             if request.method.as_deref() == Some("GET")
                 && request.url.contains("/api/attachments.redirect?id=")
             {
+                if self.state.borrow().rate_limit_images_remaining > 0 {
+                    self.state.borrow_mut().rate_limit_images_remaining -= 1;
+                    return Ok(FetchResponse {
+                        status: 429,
+                        headers: json!({ "retry-after": "2" }),
+                        body: Some(STANDARD.encode(r#"{"ok":false,"message":"Rate limited"}"#)),
+                    });
+                }
                 let att_id = request
                     .url
                     .split("id=")
@@ -2070,5 +2163,66 @@ mod tests {
         assert_eq!(second.images_failed, 0);
         assert_eq!(second.remaining_images, 0);
         assert!(!second.has_more());
+    }
+
+    #[test]
+    fn rate_limit_and_denied_redirect_do_not_permanently_blacklist_images() {
+        let host = MockHost::new();
+        let png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        host.add_remote_image(
+            "img-s3",
+            "shot.png",
+            "image/png",
+            png,
+            Some("https://s3.example.com/bucket/shot.png"),
+        );
+        host.add_remote_doc(
+            "d-img",
+            "col-eng",
+            None,
+            "With S3 Image",
+            "![shot](/api/attachments.redirect?id=img-s3)",
+        );
+
+        let cfg = OutlineConfig {
+            base_url: "https://wiki.example.com".into(),
+            collection_id: "col-eng".into(),
+            target_folder: "Outline".into(),
+            sync_mode: SyncMode::PullOnly,
+            ..OutlineConfig::default()
+        };
+        let client = OutlineClient::new(&host, cfg.base_url.clone(), "ol_api_secret");
+
+        // 1. Simulate HTTP 429 rate limit -> yields with backoff, does NOT blacklist.
+        host.state.borrow_mut().rate_limit_images_remaining = 1;
+        let mut cache = None;
+        let s1 =
+            synchronize_workspace_with_cache(&host, &client, "ws1", &cfg, "en", &mut cache, false)
+                .unwrap();
+        assert_eq!(s1.created_local, 1);
+        assert_eq!(s1.images_imported, 0);
+        assert_eq!(s1.images_failed, 0);
+        assert_eq!(s1.remaining_images, 1);
+        assert_eq!(s1.continue_delay_ms, 2_000);
+        assert!(s1.should_continue());
+
+        // 2. Simulate denied S3 redirect origin -> pauses for permission, surfaces exact origin, does NOT blacklist.
+        host.state.borrow_mut().deny_redirect_origin = true;
+        let s2 =
+            synchronize_workspace_with_cache(&host, &client, "ws1", &cfg, "en", &mut cache, true)
+                .unwrap();
+        assert!(s2.paused_for_permission);
+        assert!(!s2.should_continue());
+        assert!(s2.denied_origins.contains("https://s3.example.com"));
+        assert_eq!(s2.images_failed, 0);
+
+        // 3. User grants S3 origin and syncs again -> image imports cleanly!
+        host.state.borrow_mut().deny_redirect_origin = false;
+        let s3 =
+            synchronize_workspace_with_cache(&host, &client, "ws1", &cfg, "en", &mut cache, false)
+                .unwrap();
+        assert_eq!(s3.images_imported, 1);
+        assert_eq!(s3.remaining_images, 0);
+        assert!(!s3.has_more());
     }
 }

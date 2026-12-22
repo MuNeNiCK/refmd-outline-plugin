@@ -327,6 +327,14 @@ pub fn load_config<H: HostApi>(host: &H, workspace: Option<&str>) -> Result<Outl
     OutlineConfig::default().normalized()
 }
 
+/// Lists workspace IDs explicitly configured in device settings (`by_workspace`),
+/// avoiding global `documents_list(None)` / `folders_list(None)` scans during `auto-sync`.
+pub fn list_configured_workspaces<H: HostApi>(host: &H) -> Vec<String> {
+    load_settings_envelope(host)
+        .map(|env| env.by_workspace.into_keys().collect())
+        .unwrap_or_default()
+}
+
 /// Loads configuration strictly configured for `workspace` (used by background
 /// `auto-sync` so unconfigured workspaces are never touched).
 pub fn load_workspace_configured<H: HostApi>(

@@ -1,7 +1,7 @@
 //! Outline Wiki HTTPS RPC client (`POST /api/<method>`) and attachment
 //! downloader built on top of RefMD's capability-checked `network.fetch`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -41,13 +41,20 @@ pub struct OutlineTreeEntry {
 
 /// Snapshot of an Outline collection combining `collections.documents` (authoritative
 /// parent-child hierarchy) and paginated `documents.list` (document contents).
-/// Tree nodes absent from `documents.list` are returned in `missing_tree_ids` so
-/// the sync engine can fetch them lazily via `documents.info` within its time budget.
+/// Reused across automatic continuation chunks so chunk 2..N avoid re-fetching
+/// the collection or re-scanning all documents for pending images.
 #[derive(Clone, Debug, Default)]
 pub struct CollectionSnapshot {
     pub docs: BTreeMap<String, OutlineDocument>,
     pub tree: BTreeMap<String, OutlineTreeEntry>,
     pub missing_tree_ids: Vec<String>,
+    /// Tree nodes whose `documents.info` returned a permanent failure (403/404)
+    /// during this sync session, so continuation chunks do not retry them.
+    pub failed_tree_ids: BTreeSet<String>,
+    /// Precomputed queue of Outline document IDs that still have pending images.
+    pub pending_image_docs: VecDeque<String>,
+    pub pending_image_docs_initialized: bool,
+    pub initial_image_docs_total: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +62,20 @@ pub struct DownloadedAttachment {
     pub filename: String,
     pub media_type: String,
     pub content_base64: String,
+}
+
+/// Classified error from downloading an Outline attachment so transient /
+/// rate-limit / permission-denied failures are NEVER permanently blacklisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentError {
+    /// RefMD `network:user` capability denied for `origin` (e.g. S3/R2 redirect).
+    Denied { origin: String, message: String },
+    /// Outline or object storage returned HTTP 429 Too Many Requests.
+    RateLimited { retry_after_ms: u64 },
+    /// Transient server (5xx), timeout (408), or network error.
+    Transient(String),
+    /// Permanent error (400/403/404/410, invalid content-type, oversized).
+    Permanent(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,29 +100,150 @@ pub struct OutlineDocument {
     pub archived_at: Option<String>,
     #[serde(default)]
     pub deleted_at: Option<String>,
+    #[serde(default)]
+    pub template: bool,
 }
 
 impl OutlineDocument {
-    fn from_api_json(val: &Value) -> Option<Self> {
-        let id = val.get("id")?.as_str()?.to_owned();
-        Some(Self {
+    pub fn is_active(&self) -> bool {
+        self.archived_at.is_none() && self.deleted_at.is_none() && !self.template
+    }
+}
+
+// --- Typed serde response structs (avoid allocating untyped `serde_json::Value` trees) ---
+
+#[derive(Deserialize)]
+struct ApiErrorBody {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AuthInfoResponse {
+    #[serde(default)]
+    data: AuthInfoData,
+}
+
+#[derive(Default, Deserialize)]
+struct AuthInfoData {
+    #[serde(default)]
+    user: AuthName,
+    #[serde(default)]
+    team: AuthName,
+}
+
+#[derive(Default, Deserialize)]
+struct AuthName {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CollectionsListResponse {
+    #[serde(default)]
+    data: Vec<ApiCollection>,
+}
+
+#[derive(Deserialize)]
+struct ApiCollection {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CollectionTreeData {
+    Array(Vec<ApiTreeNode>),
+    Node(ApiTreeNode),
+}
+
+#[derive(Deserialize)]
+struct CollectionTreeResponse {
+    #[serde(default)]
+    data: Option<CollectionTreeData>,
+}
+
+#[derive(Deserialize)]
+struct ApiTreeNode {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    children: Vec<ApiTreeNode>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiOutlineDocument {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    url_id: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    collection_id: Option<String>,
+    #[serde(default)]
+    parent_document_id: Option<String>,
+    #[serde(default)]
+    revision: Option<u64>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    archived_at: Option<String>,
+    #[serde(default)]
+    deleted_at: Option<String>,
+    #[serde(default)]
+    template: bool,
+}
+
+impl ApiOutlineDocument {
+    fn into_document(self) -> Option<OutlineDocument> {
+        let id = self.id.filter(|s| !s.is_empty())?;
+        Some(OutlineDocument {
             id,
-            url_id: val["urlId"].as_str().unwrap_or_default().to_owned(),
-            url: val["url"].as_str().unwrap_or_default().to_owned(),
-            title: val["title"].as_str().unwrap_or("Untitled").to_owned(),
-            text: val["text"].as_str().unwrap_or_default().to_owned(),
-            collection_id: val["collectionId"].as_str().map(str::to_owned),
-            parent_document_id: val["parentDocumentId"].as_str().map(str::to_owned),
-            revision: val["revision"].as_u64().unwrap_or(0),
-            updated_at: val["updatedAt"].as_str().unwrap_or_default().to_owned(),
-            archived_at: val["archivedAt"].as_str().map(str::to_owned),
-            deleted_at: val["deletedAt"].as_str().map(str::to_owned),
+            url_id: self.url_id.unwrap_or_default(),
+            url: self.url.unwrap_or_default(),
+            title: self.title.unwrap_or_else(|| "Untitled".to_owned()),
+            text: self.text.unwrap_or_default(),
+            collection_id: self.collection_id,
+            parent_document_id: self.parent_document_id,
+            revision: self.revision.unwrap_or(0),
+            updated_at: self.updated_at.unwrap_or_default(),
+            archived_at: self.archived_at,
+            deleted_at: self.deleted_at,
+            template: self.template,
         })
     }
+}
 
-    pub fn is_active(&self) -> bool {
-        self.archived_at.is_none() && self.deleted_at.is_none()
-    }
+#[derive(Deserialize)]
+struct DocumentsListResponse {
+    #[serde(default)]
+    data: Vec<ApiOutlineDocument>,
+    #[serde(default)]
+    pagination: Option<ApiPagination>,
+}
+
+#[derive(Deserialize)]
+struct ApiPagination {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct DocumentInfoResponse {
+    #[serde(default)]
+    data: Option<ApiOutlineDocument>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -190,24 +332,31 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
         };
 
         if !(200..300).contains(&response.status) {
-            let detail = serde_json::from_slice::<Value>(&raw_body)
+            let detail = serde_json::from_slice::<ApiErrorBody>(&raw_body)
                 .ok()
-                .and_then(|v| {
-                    v["message"]
-                        .as_str()
-                        .or_else(|| v["error"].as_str())
-                        .map(str::to_owned)
-                })
+                .and_then(|v| v.message.or(v.error))
                 .unwrap_or_else(|| String::from_utf8_lossy(&raw_body).trim().to_owned());
-            return Err(Error::failed(format!(
-                "Outline API {endpoint} failed (HTTP {}): {}",
-                response.status,
-                if detail.is_empty() {
-                    "empty response"
-                } else {
-                    &detail
-                }
-            )));
+            let code = if response.status == 429 {
+                "rate_limited"
+            } else if response.status == 404 {
+                "not_found"
+            } else if response.status == 401 || response.status == 403 {
+                "denied"
+            } else {
+                "failed"
+            };
+            return Err(Error::new(
+                code,
+                format!(
+                    "Outline API {endpoint} failed (HTTP {}): {}",
+                    response.status,
+                    if detail.is_empty() {
+                        "empty response"
+                    } else {
+                        &detail
+                    }
+                ),
+            ));
         }
 
         serde_json::from_slice::<R>(&raw_body)
@@ -216,18 +365,14 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
 
     /// Calls `POST /api/auth.info` to verify credentials and server reachability.
     pub fn auth_info(&self) -> Result<AuthInfo, Error> {
-        let resp: Value = self.post_rpc("auth.info", &json!({}))?;
-        let user_name = resp["data"]["user"]["name"]
-            .as_str()
-            .unwrap_or("Unknown User")
-            .to_owned();
-        let team_name = resp["data"]["team"]["name"]
-            .as_str()
-            .unwrap_or("Outline")
-            .to_owned();
+        let resp: AuthInfoResponse = self.post_rpc("auth.info", &json!({}))?;
         Ok(AuthInfo {
-            user_name,
-            team_name,
+            user_name: resp
+                .data
+                .user
+                .name
+                .unwrap_or_else(|| "Unknown User".to_owned()),
+            team_name: resp.data.team.name.unwrap_or_else(|| "Outline".to_owned()),
         })
     }
 
@@ -237,23 +382,17 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
         let mut offset = 0usize;
 
         for _ in 0..10 {
-            let resp: Value = self.post_rpc(
+            let resp: CollectionsListResponse = self.post_rpc(
                 "collections.list",
                 &json!({
                     "limit": PAGE_LIMIT,
                     "offset": offset,
                 }),
             )?;
-            let Some(items) = resp["data"].as_array() else {
-                break;
-            };
-            let count = items.len();
-            for item in items {
-                if let (Some(id), Some(name)) = (item["id"].as_str(), item["name"].as_str()) {
-                    collections.push(OutlineCollection {
-                        id: id.to_owned(),
-                        name: name.to_owned(),
-                    });
+            let count = resp.data.len();
+            for item in resp.data {
+                if let (Some(id), Some(name)) = (item.id, item.name) {
+                    collections.push(OutlineCollection { id, name });
                 }
             }
             if count < PAGE_LIMIT {
@@ -270,34 +409,38 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
         &self,
         collection_id: &str,
     ) -> Result<BTreeMap<String, OutlineTreeEntry>, Error> {
-        let resp: Value =
+        let resp: CollectionTreeResponse =
             self.post_rpc("collections.documents", &json!({ "id": collection_id }))?;
         let mut entries = BTreeMap::new();
-        if let Some(roots) = resp["data"].as_array() {
-            collect_tree_nodes(roots, None, 0, &mut entries);
-        } else if let Some(obj) = resp["data"].as_object()
-            && let Some(children) = obj.get("children").and_then(Value::as_array)
-        {
-            if obj.get("id").and_then(Value::as_str).is_some() {
-                collect_tree_nodes(std::slice::from_ref(&resp["data"]), None, 0, &mut entries);
-            } else {
-                collect_tree_nodes(children, None, 0, &mut entries);
+        match resp.data {
+            Some(CollectionTreeData::Array(roots)) => {
+                collect_tree_nodes(&roots, None, 0, &mut entries);
             }
+            Some(CollectionTreeData::Node(root)) => {
+                if root.id.as_deref().is_some_and(|s| !s.is_empty()) {
+                    collect_tree_nodes(&[root], None, 0, &mut entries);
+                } else {
+                    collect_tree_nodes(&root.children, None, 0, &mut entries);
+                }
+            }
+            None => {}
         }
         Ok(entries)
     }
 
     /// Fetches a single document via `POST /api/documents.info`.
     pub fn get_document(&self, id: &str) -> Result<OutlineDocument, Error> {
-        let resp: Value = self.post_rpc("documents.info", &json!({ "id": id }))?;
-        OutlineDocument::from_api_json(&resp["data"])
+        let resp: DocumentInfoResponse = self.post_rpc("documents.info", &json!({ "id": id }))?;
+        resp.data
+            .and_then(ApiOutlineDocument::into_document)
             .ok_or_else(|| Error::new("not_found", format!("Outline document {id} not found")))
     }
 
-    /// Lists all active (non-archived, non-deleted) documents in a collection,
-    /// combining `collections.documents` (authoritative parent-child tree) with
-    /// paginated `documents.list`. Any tree node absent from `documents.list`
-    /// is returned in `missing_tree_ids` for lazy `documents.info` fetching.
+    /// Lists all active (non-archived, non-deleted, non-template) documents in a
+    /// collection, combining `collections.documents` (authoritative parent-child
+    /// tree) with paginated `documents.list`. Any tree node absent from
+    /// `documents.list` is returned in `missing_tree_ids` for lazy `documents.info`
+    /// fetching.
     pub fn list_collection_documents(
         &self,
         collection_id: &str,
@@ -308,7 +451,7 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
         let mut offset = 0usize;
 
         for _ in 0..MAX_PAGES {
-            let resp: Value = self.post_rpc(
+            let resp: DocumentsListResponse = self.post_rpc(
                 "documents.list",
                 &json!({
                     "collectionId": collection_id,
@@ -318,23 +461,20 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
                     "direction": "ASC",
                 }),
             )?;
-            let Some(items) = resp["data"].as_array() else {
-                break;
-            };
-            let count = items.len();
+            let count = resp.data.len();
             if count == 0 {
                 break;
             }
-            for item in items {
-                if let Some(doc) = OutlineDocument::from_api_json(item)
+            for item in resp.data {
+                if let Some(doc) = item.into_document()
                     && doc.is_active()
                 {
                     by_id.entry(doc.id.clone()).or_insert(doc);
                 }
             }
-            let page_limit = resp["pagination"]["limit"]
-                .as_u64()
-                .map(|v| v as usize)
+            let page_limit = resp
+                .pagination
+                .and_then(|p| p.limit)
                 .filter(|&v| v > 0)
                 .unwrap_or(PAGE_LIMIT);
             if count < page_limit {
@@ -361,27 +501,36 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
             docs: by_id,
             tree,
             missing_tree_ids,
+            failed_tree_ids: BTreeSet::new(),
+            pending_image_docs: VecDeque::new(),
+            pending_image_docs_initialized: false,
+            initial_image_docs_total: 0,
         })
     }
 
     /// Creates a new document in Outline via `POST /api/documents.create`.
     pub fn create_document(&self, req: &CreateOutlineDoc<'_>) -> Result<OutlineDocument, Error> {
-        let resp: Value = self.post_rpc("documents.create", req)?;
-        OutlineDocument::from_api_json(&resp["data"])
+        let resp: DocumentInfoResponse = self.post_rpc("documents.create", req)?;
+        resp.data
+            .and_then(ApiOutlineDocument::into_document)
             .ok_or_else(|| Error::failed("Outline documents.create returned no document"))
     }
 
     /// Updates an existing document in Outline via `POST /api/documents.update`.
     pub fn update_document(&self, req: &UpdateOutlineDoc<'_>) -> Result<OutlineDocument, Error> {
-        let resp: Value = self.post_rpc("documents.update", req)?;
-        OutlineDocument::from_api_json(&resp["data"])
+        let resp: DocumentInfoResponse = self.post_rpc("documents.update", req)?;
+        resp.data
+            .and_then(ApiOutlineDocument::into_document)
             .ok_or_else(|| Error::failed("Outline documents.update returned no document"))
     }
 
     /// Downloads an Outline attachment by UUID via `GET /api/attachments.redirect?id=<id>`,
     /// following redirects (without leaking the Outline Bearer token to cross-origin
     /// object storage like S3/R2/MinIO).
-    pub fn download_attachment(&self, attachment_id: &str) -> Result<DownloadedAttachment, Error> {
+    pub fn download_attachment(
+        &self,
+        attachment_id: &str,
+    ) -> Result<DownloadedAttachment, AttachmentError> {
         let mut url = format!(
             "{}/api/attachments.redirect?id={}",
             self.base_url.trim_end_matches('/'),
@@ -390,54 +539,83 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
         let outline_origin = self.origin();
 
         for _ in 0..MAX_REDIRECT_HOPS {
+            let cur_origin = extract_origin(&url);
             let mut headers = BTreeMap::new();
             headers.insert("Accept".to_owned(), "*/*".to_owned());
-            if extract_origin(&url).eq_ignore_ascii_case(&outline_origin) {
+            if cur_origin.eq_ignore_ascii_case(&outline_origin) {
                 headers.insert("Authorization".to_owned(), format!("Bearer {}", self.token));
             }
 
-            let response = self.host.fetch(&FetchRequest {
-                url: url.clone(),
-                method: Some("GET".to_owned()),
-                headers,
-                body: None,
-            })?;
+            let response = self
+                .host
+                .fetch(&FetchRequest {
+                    url: url.clone(),
+                    method: Some("GET".to_owned()),
+                    headers,
+                    body: None,
+                })
+                .map_err(|err| {
+                    if err.code == "denied" {
+                        AttachmentError::Denied {
+                            origin: cur_origin.clone(),
+                            message: err.message,
+                        }
+                    } else {
+                        AttachmentError::Transient(err.message)
+                    }
+                })?;
 
             if (300..400).contains(&response.status) {
                 let Some(location) = header_value(&response.headers, "location") else {
-                    return Err(Error::failed(format!(
+                    return Err(AttachmentError::Permanent(format!(
                         "Outline attachment {attachment_id} returned HTTP {} without Location header",
                         response.status
                     )));
                 };
-                url = resolve_redirect_url(&url, location)?;
+                url = resolve_redirect_url(&url, location)
+                    .map_err(|e| AttachmentError::Permanent(e.message))?;
                 continue;
             }
 
+            if response.status == 429 {
+                let retry_after_ms = header_value(&response.headers, "retry-after")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .map(|secs| secs.saturating_mul(1_000).clamp(1_000, 5_000))
+                    .unwrap_or(2_500);
+                return Err(AttachmentError::RateLimited { retry_after_ms });
+            }
+
+            if response.status == 408 || response.status >= 500 {
+                return Err(AttachmentError::Transient(format!(
+                    "Outline attachment {attachment_id} temporary error (HTTP {})",
+                    response.status
+                )));
+            }
+
             if !(200..300).contains(&response.status) {
-                return Err(Error::failed(format!(
+                return Err(AttachmentError::Permanent(format!(
                     "Outline attachment {attachment_id} download failed (HTTP {})",
                     response.status
                 )));
             }
 
             let Some(b64) = response.body.filter(|s| !s.is_empty()) else {
-                return Err(Error::failed(format!(
+                return Err(AttachmentError::Permanent(format!(
                     "Outline attachment {attachment_id} returned empty body"
                 )));
             };
             let approx_bytes = (b64.len() / 4) * 3;
             if approx_bytes == 0 || approx_bytes > MAX_ATTACHMENT_BYTES {
-                return Err(Error::failed(format!(
+                return Err(AttachmentError::Permanent(format!(
                     "Outline attachment {attachment_id} size out of bounds ({approx_bytes} bytes)"
                 )));
             }
             // Only decode the first 258 bytes (344 base64 chars) for magic-byte
             // sniffing instead of decoding multi-megabyte attachments in WASM.
             let prefix_len = (b64.len().min(344) / 4) * 4;
-            let head_bytes = STANDARD
-                .decode(&b64[..prefix_len])
-                .map_err(|e| Error::failed(format!("invalid base64 attachment body: {e}")))?;
+            let head_bytes = STANDARD.decode(&b64[..prefix_len]).map_err(|e| {
+                AttachmentError::Permanent(format!("invalid base64 attachment body: {e}"))
+            })?;
 
             let raw_ct = header_value(&response.headers, "content-type")
                 .map(|ct| {
@@ -449,7 +627,7 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
                 })
                 .unwrap_or_default();
             if raw_ct == "text/html" || raw_ct == "application/json" {
-                return Err(Error::failed(format!(
+                return Err(AttachmentError::Permanent(format!(
                     "Outline attachment {attachment_id} returned unexpected content-type {raw_ct}"
                 )));
             }
@@ -478,23 +656,23 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
             });
         }
 
-        Err(Error::failed(format!(
+        Err(AttachmentError::Permanent(format!(
             "Outline attachment {attachment_id} exceeded redirect limit"
         )))
     }
 }
 
 fn collect_tree_nodes(
-    nodes: &[Value],
+    nodes: &[ApiTreeNode],
     parent_id: Option<&str>,
     depth: usize,
     out: &mut BTreeMap<String, OutlineTreeEntry>,
 ) {
     for node in nodes {
-        let Some(id) = node["id"].as_str().filter(|s| !s.is_empty()) else {
+        let Some(id) = node.id.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };
-        let title = node["title"].as_str().unwrap_or("Untitled").to_owned();
+        let title = node.title.as_deref().unwrap_or("Untitled").to_owned();
         out.insert(
             id.to_owned(),
             OutlineTreeEntry {
@@ -503,8 +681,8 @@ fn collect_tree_nodes(
                 depth,
             },
         );
-        if let Some(children) = node["children"].as_array() {
-            collect_tree_nodes(children, Some(id), depth + 1, out);
+        if !node.children.is_empty() {
+            collect_tree_nodes(&node.children, Some(id), depth + 1, out);
         }
     }
 }

@@ -7,7 +7,7 @@ use refmd_sdk::host::CreateAttachment;
 
 use crate::config::extract_origin;
 use crate::host_bridge::HostApi;
-use crate::outline::OutlineClient;
+use crate::outline::{AttachmentError, OutlineClient};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MarkdownImageSpan {
@@ -288,8 +288,26 @@ pub fn localize_known_outline_images(
     out
 }
 
+/// Outcome of a budgeted image import pass on one document.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageImportOutcome {
+    pub text: String,
+    pub imported: usize,
+    pub permanent_failed: usize,
+    pub bytes_transferred: usize,
+    pub had_more: bool,
+    /// Non-empty if a redirect origin was denied by RefMD `network:user`.
+    pub denied_origin: Option<String>,
+    /// Set if Outline/storage returned HTTP 429 or a transient network error.
+    pub backoff_ms: Option<u64>,
+    pub last_error: Option<String>,
+}
+
 /// Returns all Outline attachment UUIDs referenced in `markdown`.
 pub fn outline_attachment_ids_in(markdown: &str, outline_base_url: &str) -> Vec<String> {
+    if !markdown.contains("attachments.redirect") {
+        return Vec::new();
+    }
     find_markdown_images(markdown)
         .into_iter()
         .filter_map(|span| extract_outline_attachment_id(&span.dest, outline_base_url))
@@ -304,6 +322,9 @@ pub fn has_unimported_outline_images(
     imported_attachments: &BTreeMap<String, String>,
     skipped_attachments: &BTreeSet<String>,
 ) -> bool {
+    if !markdown.contains("attachments.redirect") {
+        return false;
+    }
     find_markdown_images(markdown).into_iter().any(|span| {
         extract_outline_attachment_id(&span.dest, outline_base_url).is_some_and(|att_id| {
             !imported_attachments.contains_key(&att_id) && !skipped_attachments.contains(&att_id)
@@ -316,13 +337,10 @@ pub fn has_unimported_outline_images(
 /// `refmd_doc_id` via `attachment.create`, and rewrites their Markdown
 /// destinations to RefMD's attachment URLs.
 ///
-/// Failed attachment IDs are inserted into `skipped_attachments` so subsequent
-/// chunks never retry them infinitely.
-///
-/// Stops downloading further images if `should_stop()` returns `true` (leaving
-/// remaining images untouched for the next chunk).
-///
-/// Returns `(rewritten_markdown, newly_imported_count, failed_count, bytes_transferred, had_more)`.
+/// Only **permanent** failures (400/403/404/410, invalid content-type, >20 MB)
+/// are inserted into `skipped_attachments`. Permission-denied (`denied`), rate
+/// limits (`429`), and transient errors stop the current pass immediately
+/// without blacklisting the attachment so it can be retried once resolved.
 pub fn import_outline_images_budgeted<H: HostApi, F: FnMut(usize) -> bool>(
     host: &H,
     client: &OutlineClient<'_, H>,
@@ -331,19 +349,31 @@ pub fn import_outline_images_budgeted<H: HostApi, F: FnMut(usize) -> bool>(
     imported_attachments: &mut BTreeMap<String, String>,
     skipped_attachments: &mut BTreeSet<String>,
     mut should_stop: F,
-) -> (String, usize, usize, usize, bool) {
+) -> ImageImportOutcome {
+    if !markdown.contains("attachments.redirect") {
+        return ImageImportOutcome {
+            text: markdown.to_owned(),
+            ..ImageImportOutcome::default()
+        };
+    }
     let spans = find_markdown_images(markdown);
     if spans.is_empty() {
-        return (markdown.to_owned(), 0, 0, 0, false);
+        return ImageImportOutcome {
+            text: markdown.to_owned(),
+            ..ImageImportOutcome::default()
+        };
     }
 
     let outline_base_url = client.base_url();
     let mut out = String::with_capacity(markdown.len());
     let mut cursor = 0usize;
     let mut imported_count = 0usize;
-    let mut failed_count = 0usize;
+    let mut permanent_failed = 0usize;
     let mut bytes_transferred = 0usize;
     let mut had_more = false;
+    let mut denied_origin: Option<String> = None;
+    let mut backoff_ms: Option<u64> = None;
+    let mut last_error: Option<String> = None;
 
     for span in spans {
         out.push_str(&markdown[cursor..span.start]);
@@ -352,34 +382,66 @@ pub fn import_outline_images_budgeted<H: HostApi, F: FnMut(usize) -> bool>(
                 out.push_str(&format!("![{}]({local_url})", span.alt));
             } else if skipped_attachments.contains(&att_id) {
                 out.push_str(&markdown[span.start..span.end]);
-            } else if should_stop(bytes_transferred) {
+            } else if denied_origin.is_some()
+                || backoff_ms.is_some()
+                || should_stop(bytes_transferred)
+            {
                 had_more = true;
                 out.push_str(&markdown[span.start..span.end]);
             } else {
-                match client.download_attachment(&att_id).and_then(|dl| {
-                    let b64_len = dl.content_base64.len();
-                    host.attachment_create(&CreateAttachment {
-                        document: refmd_doc_id.to_owned(),
-                        name: dl.filename,
-                        media_type: dl.media_type,
-                        content: dl.content_base64,
-                    })
-                    .map(|created| (created, b64_len))
-                }) {
-                    Ok((created, b64_len)) => {
-                        bytes_transferred += b64_len;
-                        if let Some(local_url) = extract_url_from_attachment_link(&created.link) {
-                            imported_attachments.insert(att_id, local_url.clone());
-                            out.push_str(&format!("![{}]({local_url})", span.alt));
-                            imported_count += 1;
-                        } else {
-                            out.push_str(&created.link);
-                            imported_count += 1;
+                match client.download_attachment(&att_id) {
+                    Ok(dl) => {
+                        let b64_len = dl.content_base64.len();
+                        match host.attachment_create(&CreateAttachment {
+                            document: refmd_doc_id.to_owned(),
+                            name: dl.filename,
+                            media_type: dl.media_type,
+                            content: dl.content_base64,
+                        }) {
+                            Ok(created) => {
+                                bytes_transferred += b64_len;
+                                if let Some(local_url) =
+                                    extract_url_from_attachment_link(&created.link)
+                                {
+                                    imported_attachments.insert(att_id, local_url.clone());
+                                    out.push_str(&format!("![{}]({local_url})", span.alt));
+                                } else {
+                                    skipped_attachments.insert(att_id);
+                                    out.push_str(&created.link);
+                                }
+                                imported_count += 1;
+                            }
+                            Err(err) => {
+                                // Host attachment_create failure (e.g. quota/transient) — do not blacklist.
+                                backoff_ms = Some(1_000);
+                                last_error = Some(err.message);
+                                had_more = true;
+                                out.push_str(&markdown[span.start..span.end]);
+                            }
                         }
                     }
-                    Err(_) => {
+                    Err(AttachmentError::Denied { origin, message }) => {
+                        denied_origin = Some(origin);
+                        last_error = Some(message);
+                        had_more = true;
+                        out.push_str(&markdown[span.start..span.end]);
+                    }
+                    Err(AttachmentError::RateLimited { retry_after_ms }) => {
+                        backoff_ms = Some(retry_after_ms);
+                        last_error = Some("Outline rate limit (HTTP 429)".to_owned());
+                        had_more = true;
+                        out.push_str(&markdown[span.start..span.end]);
+                    }
+                    Err(AttachmentError::Transient(msg)) => {
+                        backoff_ms = Some(2_000);
+                        last_error = Some(msg);
+                        had_more = true;
+                        out.push_str(&markdown[span.start..span.end]);
+                    }
+                    Err(AttachmentError::Permanent(msg)) => {
                         skipped_attachments.insert(att_id);
-                        failed_count += 1;
+                        permanent_failed += 1;
+                        last_error = Some(msg);
                         out.push_str(&markdown[span.start..span.end]);
                     }
                 }
@@ -391,13 +453,16 @@ pub fn import_outline_images_budgeted<H: HostApi, F: FnMut(usize) -> bool>(
     }
 
     out.push_str(&markdown[cursor..]);
-    (
-        out,
-        imported_count,
-        failed_count,
+    ImageImportOutcome {
+        text: out,
+        imported: imported_count,
+        permanent_failed,
         bytes_transferred,
         had_more,
-    )
+        denied_origin,
+        backoff_ms,
+        last_error,
+    }
 }
 
 /// Convenience wrapper without an early-stop callback.
@@ -409,7 +474,7 @@ pub fn import_outline_images<H: HostApi>(
     imported_attachments: &mut BTreeMap<String, String>,
 ) -> (String, usize, usize) {
     let mut skipped = BTreeSet::new();
-    let (out, ok, err, _, _) = import_outline_images_budgeted(
+    let res = import_outline_images_budgeted(
         host,
         client,
         refmd_doc_id,
@@ -418,7 +483,7 @@ pub fn import_outline_images<H: HostApi>(
         &mut skipped,
         |_| false,
     );
-    (out, ok, err)
+    (res.text, res.imported, res.permanent_failed)
 }
 
 /// Translates previously imported RefMD attachment URLs back to Outline's
