@@ -45,6 +45,8 @@ struct SettingsDraft {
     pending_token: String,
     status_message: String,
     status_kind: String,
+    continuing: bool,
+    continue_until_ms: u64,
 }
 
 #[derive(Default)]
@@ -158,6 +160,9 @@ impl OutlinePlugin {
         }
         let client = self.client_for(host, Some(&ws), &cfg, None)?;
         let summary = synchronize_workspace(host, &client, &ws, &cfg, self.lang())?;
+        if summary.has_more() {
+            return Ok(json!({ "continue": true, "delay_ms": 100 }));
+        }
         let msg = self.format_sync_summary(&summary);
         self.notify_best_effort(host, &msg);
         Ok(Value::Null)
@@ -176,9 +181,7 @@ impl OutlinePlugin {
                 workspace,
                 config: cfg,
                 saved_base_url,
-                pending_token: String::new(),
-                status_message: String::new(),
-                status_kind: String::new(),
+                ..SettingsDraft::default()
             };
             self.settings_views.insert(key.clone(), draft);
             return self.render_settings_view(host, &key);
@@ -367,6 +370,8 @@ impl OutlinePlugin {
                 })();
                 match res {
                     Ok(()) => {
+                        draft.continuing = false;
+                        draft.continue_until_ms = 0;
                         draft.status_kind = "ok".to_owned();
                         draft.status_message = locale::t(&lang, "settings.state_reset");
                     }
@@ -376,36 +381,17 @@ impl OutlinePlugin {
                     }
                 }
             }
+            "btn-stop-sync" if event_type == "click" => {
+                draft.continuing = false;
+                draft.continue_until_ms = 0;
+                draft.status_kind = "ok".to_owned();
+                draft.status_message = locale::t(&lang, "settings.sync_stopped");
+            }
             "btn-sync-now" if event_type == "click" => {
-                let res = (|| -> Result<String, Error> {
-                    let typed_token = Self::persist_draft(host, &mut draft)?;
-                    if draft.config.collection_id.trim().is_empty() {
-                        return Err(Error::invalid(locale::t(&lang, "error.missing_collection")));
-                    }
-                    let ws = draft
-                        .workspace
-                        .clone()
-                        .or_else(|| self.resolve_workspace(host, &Value::Null))
-                        .ok_or_else(|| {
-                            Error::invalid(locale::t(&lang, "error.missing_workspace"))
-                        })?;
-                    let client =
-                        self.client_for(host, Some(&ws), &draft.config, typed_token.as_deref())?;
-                    let summary = synchronize_workspace(host, &client, &ws, &draft.config, &lang)?;
-                    let msg = self.format_sync_summary(&summary);
-                    self.notify_best_effort(host, &msg);
-                    Ok(msg)
-                })();
-                match res {
-                    Ok(msg) => {
-                        draft.status_kind = "ok".to_owned();
-                        draft.status_message = msg;
-                    }
-                    Err(err) => {
-                        draft.status_kind = "err".to_owned();
-                        draft.status_message = err.message;
-                    }
-                }
+                self.run_settings_sync_chunk(host, &mut draft, &lang);
+            }
+            "sync-continue" if event_type == "end" && draft.continuing => {
+                self.run_settings_sync_chunk(host, &mut draft, &lang);
             }
             _ if event_type == "change" => {
                 if let Err(err) = Self::persist_draft(host, &mut draft) {
@@ -419,6 +405,43 @@ impl OutlinePlugin {
             _ => {}
         }
         self.settings_views.insert(key.to_owned(), draft);
+    }
+
+    fn run_settings_sync_chunk<H: HostApi>(&self, host: &H, draft: &mut SettingsDraft, lang: &str) {
+        let res = (|| -> Result<sync::SyncSummary, Error> {
+            let typed_token = Self::persist_draft(host, draft)?;
+            if draft.config.collection_id.trim().is_empty() {
+                return Err(Error::invalid(locale::t(lang, "error.missing_collection")));
+            }
+            let ws = draft
+                .workspace
+                .clone()
+                .or_else(|| self.resolve_workspace(host, &Value::Null))
+                .ok_or_else(|| Error::invalid(locale::t(lang, "error.missing_workspace")))?;
+            let client = self.client_for(host, Some(&ws), &draft.config, typed_token.as_deref())?;
+            synchronize_workspace(host, &client, &ws, &draft.config, lang)
+        })();
+        match res {
+            Ok(summary) => {
+                let msg = self.format_sync_summary(&summary);
+                if summary.has_more() {
+                    draft.continuing = true;
+                    draft.continue_until_ms = host.time_now().unwrap_or(0).saturating_add(500);
+                } else {
+                    draft.continuing = false;
+                    draft.continue_until_ms = 0;
+                    self.notify_best_effort(host, &msg);
+                }
+                draft.status_kind = "ok".to_owned();
+                draft.status_message = msg;
+            }
+            Err(err) => {
+                draft.continuing = false;
+                draft.continue_until_ms = 0;
+                draft.status_kind = "err".to_owned();
+                draft.status_message = err.message;
+            }
+        }
     }
 
     fn run_connect_and_load_collections<H: HostApi>(
@@ -486,6 +509,8 @@ impl OutlinePlugin {
                 "synced_count": synced_count,
                 "remote_total": remote_total,
                 "sync_percent": sync_percent,
+                "continuing": draft.continuing,
+                "continue_until_ms": draft.continue_until_ms,
             }),
         )
         .to_value()
@@ -590,6 +615,15 @@ impl OutlinePlugin {
                 self.lang(),
                 "notify.sync_remaining",
                 &[("remaining", &summary.remaining.to_string())],
+            );
+            msg.push(' ');
+            msg.push_str(&suffix);
+        }
+        if summary.remaining_images > 0 {
+            let suffix = locale::t_with(
+                self.lang(),
+                "notify.sync_remaining_images",
+                &[("remaining", &summary.remaining_images.to_string())],
             );
             msg.push(' ');
             msg.push_str(&suffix);
@@ -1811,8 +1845,8 @@ mod tests {
         {
             let mut st = host.state.borrow_mut();
             st.clock_ms = 1_000_000;
-            // Advance 800s per time_now() call so first sync yields after importing 2 docs.
-            st.clock_step_ms = 800_000;
+            // Advance 25s per time_now() call so first sync yields after importing 2 docs.
+            st.clock_step_ms = 25_000;
         }
         host.add_remote_doc("d1", "col-eng", None, "Parent", "Root body");
         host.add_remote_doc("d2", "col-eng", Some("d1"), "Child A", "Body A");

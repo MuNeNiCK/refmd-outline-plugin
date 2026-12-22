@@ -288,21 +288,38 @@ pub fn localize_known_outline_images(
     out
 }
 
+/// Returns `true` if `markdown` references at least one Outline attachment
+/// image that is not yet recorded in `imported_attachments`.
+pub fn has_unimported_outline_images(
+    markdown: &str,
+    outline_base_url: &str,
+    imported_attachments: &BTreeMap<String, String>,
+) -> bool {
+    find_markdown_images(markdown).into_iter().any(|span| {
+        extract_outline_attachment_id(&span.dest, outline_base_url)
+            .is_some_and(|att_id| !imported_attachments.contains_key(&att_id))
+    })
+}
+
 /// Downloads any Outline images referenced in `markdown` that are not yet in
 /// `imported_attachments`, attaches them to `refmd_doc_id` via `attachment.create`,
 /// and rewrites their Markdown destinations to RefMD's attachment URLs.
 ///
-/// Returns `(rewritten_markdown, newly_imported_count, failed_count)`.
-pub fn import_outline_images<H: HostApi>(
+/// Stops downloading further images if `should_stop()` returns `true` (leaving
+/// remaining images untouched for the next chunk).
+///
+/// Returns `(rewritten_markdown, newly_imported_count, failed_count, had_more)`.
+pub fn import_outline_images_budgeted<H: HostApi, F: FnMut() -> bool>(
     host: &H,
     client: &OutlineClient<'_, H>,
     refmd_doc_id: &str,
     markdown: &str,
     imported_attachments: &mut BTreeMap<String, String>,
-) -> (String, usize, usize) {
+    mut should_stop: F,
+) -> (String, usize, usize, bool) {
     let spans = find_markdown_images(markdown);
     if spans.is_empty() {
-        return (markdown.to_owned(), 0, 0);
+        return (markdown.to_owned(), 0, 0, false);
     }
 
     let outline_base_url = client.base_url();
@@ -310,12 +327,16 @@ pub fn import_outline_images<H: HostApi>(
     let mut cursor = 0usize;
     let mut imported_count = 0usize;
     let mut failed_count = 0usize;
+    let mut had_more = false;
 
     for span in spans {
         out.push_str(&markdown[cursor..span.start]);
         if let Some(att_id) = extract_outline_attachment_id(&span.dest, outline_base_url) {
             if let Some(local_url) = imported_attachments.get(&att_id) {
                 out.push_str(&format!("![{}]({local_url})", span.alt));
+            } else if should_stop() {
+                had_more = true;
+                out.push_str(&markdown[span.start..span.end]);
             } else {
                 match client.download_attachment(&att_id).and_then(|dl| {
                     host.attachment_create(&CreateAttachment {
@@ -348,7 +369,26 @@ pub fn import_outline_images<H: HostApi>(
     }
 
     out.push_str(&markdown[cursor..]);
-    (out, imported_count, failed_count)
+    (out, imported_count, failed_count, had_more)
+}
+
+/// Convenience wrapper without an early-stop callback.
+pub fn import_outline_images<H: HostApi>(
+    host: &H,
+    client: &OutlineClient<'_, H>,
+    refmd_doc_id: &str,
+    markdown: &str,
+    imported_attachments: &mut BTreeMap<String, String>,
+) -> (String, usize, usize) {
+    let (out, ok, err, _) = import_outline_images_budgeted(
+        host,
+        client,
+        refmd_doc_id,
+        markdown,
+        imported_attachments,
+        || false,
+    );
+    (out, ok, err)
 }
 
 /// Translates previously imported RefMD attachment URLs back to Outline's

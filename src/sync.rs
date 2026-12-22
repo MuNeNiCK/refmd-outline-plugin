@@ -12,17 +12,21 @@ use crate::config::{
 };
 use crate::host_bridge::{HostApi, data_get, data_set, save_text_if_changed};
 use crate::images::{
-    import_outline_images, localize_known_outline_images, restore_outline_image_urls,
+    has_unimported_outline_images, import_outline_images, import_outline_images_budgeted,
+    localize_known_outline_images, restore_outline_image_urls,
 };
 use crate::merge::{content_hash, merge_three_way, normalize_newlines};
 use crate::outline::{
     CreateOutlineDoc, OutlineClient, OutlineDocument, OutlineTreeEntry, UpdateOutlineDoc,
 };
 
-/// Soft wall-clock budget per sync invocation (25 minutes, safely below RefMD's
-/// 30-minute `MAX_PROGRESS_DEADLINE` for progress-reporting plugin requests).
-const SYNC_TIME_BUDGET_MS: u64 = 25 * 60_000;
-const CHECKPOINT_INTERVAL: usize = 25;
+/// Soft wall-clock budget per sync chunk (35 seconds, safely below RefMD's
+/// untouched 60-second sandbox deadline).
+const SYNC_TIME_BUDGET_MS: u64 = 35_000;
+/// Cap downloaded images per chunk so cumulative `attachment.create` payloads
+/// stay well below RefMD's 128 MiB per-request host call byte limit.
+const MAX_IMAGES_PER_CHUNK: usize = 25;
+const CHECKPOINT_INTERVAL: usize = 20;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncSummary {
@@ -37,11 +41,19 @@ pub struct SyncSummary {
     #[serde(default)]
     pub remaining: usize,
     #[serde(default)]
+    pub remaining_images: usize,
+    #[serde(default)]
     pub failed_remote: usize,
     #[serde(default)]
     pub remote_total: usize,
     #[serde(default)]
     pub synced_total: usize,
+}
+
+impl SyncSummary {
+    pub fn has_more(&self) -> bool {
+        self.remaining > 0 || self.remaining_images > 0
+    }
 }
 
 pub fn is_markdown_kind(kind: &str) -> bool {
@@ -470,7 +482,7 @@ pub fn synchronize_workspace<H: HostApi>(
         match (local_changed, remote_changed, config.sync_mode) {
             (false, false, _) => {
                 // Re-home documents whose folder doesn't match Outline's hierarchy
-                // (e.g. previously imported flat) and retry any unimported images.
+                // (e.g. previously imported flat). Pending images are imported in Phase 4.5.
                 if config.sync_mode.allows_pull() {
                     let desired_folder =
                         outline_target_folder_for(&remote, &remote_by_id, &tree, &target_folder);
@@ -482,31 +494,13 @@ pub fn synchronize_workspace<H: HostApi>(
                         &rec.refmd_id,
                         &desired_folder,
                     )?;
-                    let mut imported_map = rec.imported_attachments.clone();
-                    let (with_imgs, newly_imported, failed) = import_outline_images(
-                        host,
-                        client,
-                        &rec.refmd_id,
-                        &remote_norm,
-                        &mut imported_map,
-                    );
-                    summary.images_imported += newly_imported;
-                    summary.images_failed += failed;
-                    if newly_imported > 0 || moved {
-                        if newly_imported > 0 {
-                            save_text_if_changed(host, &rec.refmd_id, &with_imgs)?;
-                        }
-                        let synced_text = if newly_imported > 0 {
-                            &with_imgs
-                        } else {
-                            &local_norm
-                        };
+                    if moved {
                         let (new_rec, meta) = build_record_and_meta(
                             &rec.refmd_id,
                             &remote,
                             &local_doc.title,
-                            synced_text,
-                            imported_map,
+                            &local_norm,
+                            rec.imported_attachments.clone(),
                         );
                         write_doc_meta(host, &rec.refmd_id, &meta);
                         state.records_by_outline.insert(outline_id, new_rec);
@@ -810,41 +804,30 @@ pub fn synchronize_workspace<H: HostApi>(
                 if let Some(existing_local_id) =
                     unlinked_local_by_path.remove(&(desired_folder.clone(), clean_title.clone()))
                 {
-                    let mut imported_map = BTreeMap::new();
-                    let (final_remote, img_ok, img_err) = import_outline_images(
-                        host,
-                        client,
-                        &existing_local_id,
-                        &remote_norm,
-                        &mut imported_map,
-                    );
-                    summary.images_imported += img_ok;
-                    summary.images_failed += img_err;
-
                     let local_full = host.document_get(&existing_local_id)?;
                     let local_norm = normalize_newlines(&local_full.text);
-                    if local_norm == final_remote || local_norm.trim().is_empty() {
-                        save_text_if_changed(host, &existing_local_id, &final_remote)?;
+                    if local_norm == remote_norm || local_norm.trim().is_empty() {
+                        save_text_if_changed(host, &existing_local_id, &remote_norm)?;
                         let (rec, meta) = build_record_and_meta(
                             &existing_local_id,
                             &remote,
                             &clean_title,
-                            &final_remote,
-                            imported_map,
+                            &remote_norm,
+                            BTreeMap::new(),
                         );
                         write_doc_meta(host, &existing_local_id, &meta);
                         state.records_by_outline.insert(remote.id.clone(), rec);
                         linked_refmd_ids.insert(existing_local_id);
                         summary.pulled += 1;
                     } else {
-                        let merged = merge_three_way("", &local_norm, &final_remote);
+                        let merged = merge_three_way("", &local_norm, &remote_norm);
                         save_text_if_changed(host, &existing_local_id, &merged.text)?;
                         let (rec, meta) = build_record_and_meta(
                             &existing_local_id,
                             &remote,
                             &clean_title,
-                            &final_remote,
-                            imported_map,
+                            &remote_norm,
+                            BTreeMap::new(),
                         );
                         write_doc_meta(host, &existing_local_id, &meta);
                         state.records_by_outline.insert(remote.id.clone(), rec);
@@ -855,6 +838,9 @@ pub fn synchronize_workspace<H: HostApi>(
                     continue;
                 }
 
+                // Phase 4 imports document text and folder hierarchy first (zero image
+                // HTTP fetches) so all documents and nested folders appear immediately.
+                // Images are downloaded in Phase 4.5 within the chunk budget.
                 let folder_id = folders.ensure_path(host, workspace, &desired_folder)?;
                 let created = host.document_create(&CreateDocument {
                     workspace: workspace.to_owned(),
@@ -864,32 +850,106 @@ pub fn synchronize_workspace<H: HostApi>(
                     text: Some(remote_norm.clone()),
                 })?;
 
-                let mut imported_map = BTreeMap::new();
-                let (final_remote, img_ok, img_err) = import_outline_images(
-                    host,
-                    client,
-                    &created.document,
-                    &remote_norm,
-                    &mut imported_map,
-                );
-                summary.images_imported += img_ok;
-                summary.images_failed += img_err;
-                if final_remote != remote_norm {
-                    save_text_if_changed(host, &created.document, &final_remote)?;
-                }
-
                 let (rec, meta) = build_record_and_meta(
                     &created.document,
                     &remote,
                     &clean_title,
-                    &final_remote,
-                    imported_map,
+                    &remote_norm,
+                    BTreeMap::new(),
                 );
                 write_doc_meta(host, &created.document, &meta);
                 state.records_by_outline.insert(remote.id.clone(), rec);
                 linked_refmd_ids.insert(created.document);
                 summary.created_local += 1;
                 maybe_checkpoint(host, workspace, &mut state, &mut dirty_since_checkpoint)?;
+            }
+        }
+
+        // 4.5. Import Outline images across synced documents in a dedicated,
+        // budget-capped pass so images never block initial document/hierarchy import.
+        let mut docs_with_pending_images: Vec<String> = Vec::new();
+        for (oid, rec) in &state.records_by_outline {
+            if let Some(remote) = remote_by_id.get(oid) {
+                let remote_norm = normalize_newlines(&remote.text);
+                if has_unimported_outline_images(
+                    &remote_norm,
+                    client.base_url(),
+                    &rec.imported_attachments,
+                ) {
+                    docs_with_pending_images.push(oid.clone());
+                }
+            }
+        }
+        if yielded {
+            summary.remaining_images += docs_with_pending_images.len();
+        } else if !docs_with_pending_images.is_empty() {
+            let img_docs_total = docs_with_pending_images.len();
+            let mut chunk_images = 0usize;
+            for (idx, oid) in docs_with_pending_images.into_iter().enumerate() {
+                if budget_exceeded(host, started_ms) || chunk_images >= MAX_IMAGES_PER_CHUNK {
+                    summary.remaining_images += img_docs_total - idx;
+                    yielded = true;
+                    break;
+                }
+                let Some(rec) = state.records_by_outline.get(&oid).cloned() else {
+                    continue;
+                };
+                let Some(remote) = remote_by_id.get(&oid).cloned() else {
+                    continue;
+                };
+                host.progress_set(
+                    &crate::locale::t_with(
+                        lang,
+                        "progress.importing_images",
+                        &[("title", &remote.title)],
+                    ),
+                    Some(idx as u64 + 1),
+                    Some(img_docs_total as u64),
+                );
+                let Ok(local_doc) = host.document_get(&rec.refmd_id) else {
+                    continue;
+                };
+                let local_norm = normalize_newlines(&local_doc.text);
+                let mut imported_map = rec.imported_attachments.clone();
+                let mut local_img_count = chunk_images;
+                let (rewritten, img_ok, img_err, had_more) = import_outline_images_budgeted(
+                    host,
+                    client,
+                    &rec.refmd_id,
+                    &local_norm,
+                    &mut imported_map,
+                    || {
+                        let stop = budget_exceeded(host, started_ms)
+                            || local_img_count >= MAX_IMAGES_PER_CHUNK;
+                        if !stop {
+                            local_img_count += 1;
+                        }
+                        stop
+                    },
+                );
+                chunk_images += img_ok + img_err;
+                summary.images_imported += img_ok;
+                summary.images_failed += img_err;
+                if img_ok > 0 {
+                    save_text_if_changed(host, &rec.refmd_id, &rewritten)?;
+                    let (new_rec, meta) = build_record_and_meta(
+                        &rec.refmd_id,
+                        &remote,
+                        &local_doc.title,
+                        &rewritten,
+                        imported_map,
+                    );
+                    write_doc_meta(host, &rec.refmd_id, &meta);
+                    state.records_by_outline.insert(oid, new_rec);
+                    state.last_sync_ms = host.time_now().unwrap_or(state.last_sync_ms);
+                    save_workspace_state(host, workspace, &state)?;
+                    dirty_since_checkpoint = 0;
+                }
+                if had_more {
+                    summary.remaining_images += img_docs_total - idx;
+                    yielded = true;
+                    break;
+                }
             }
         }
     }

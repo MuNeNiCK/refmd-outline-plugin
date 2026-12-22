@@ -130,15 +130,26 @@
       </div>
     {% endif %}
 
+    {% if continuing %}
+      <refmd-timer id="sync-continue" until="{{ continue_until_ms }}"></refmd-timer>
+    {% endif %}
+
     <div class="outline-actions">
       <button id="btn-save-settings" class="outline-btn primary" type="button">
         <refmd-icon name="check"></refmd-icon>
         <span>{{ t("settings.save") }}</span>
       </button>
-      <button id="btn-sync-now" class="outline-btn" type="button">
-        <refmd-icon name="refresh-cw"></refmd-icon>
-        <span>{{ t("settings.sync_now") }}</span>
-      </button>
+      {% if continuing %}
+        <button id="btn-stop-sync" class="outline-btn danger" type="button">
+          <refmd-icon name="square"></refmd-icon>
+          <span>{{ t("settings.stop_sync") }}</span>
+        </button>
+      {% else %}
+        <button id="btn-sync-now" class="outline-btn" type="button">
+          <refmd-icon name="refresh-cw"></refmd-icon>
+          <span>{{ t("settings.sync_now") }}</span>
+        </button>
+      {% endif %}
       <button id="btn-reset-state" class="outline-btn danger" type="button">
         <refmd-icon name="rotate-ccw"></refmd-icon>
         <span>{{ t("settings.reset_state") }}</span>
