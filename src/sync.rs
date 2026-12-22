@@ -21,12 +21,13 @@ use crate::outline::{
     UpdateOutlineDoc,
 };
 
-/// Default soft wall-clock budget per sync chunk (25 seconds, safely below
-/// RefMD's untouched 60-second sandbox deadline).
-pub const DEFAULT_SYNC_BUDGET_MS: u64 = 25_000;
+/// Default soft wall-clock budget per sync chunk (15 seconds, leaving 45 seconds
+/// of headroom below RefMD's untouched 60-second sandbox deadline so even a slow
+/// single HTTP fetch + redirect + attachment write cannot time out).
+pub const DEFAULT_SYNC_BUDGET_MS: u64 = 15_000;
 /// Cap newly imported documents per chunk so WASM CPU stays well under RefMD's
 /// 2-second per-request CPU budget.
-const MAX_DOCS_PER_CHUNK: usize = 80;
+const MAX_DOCS_PER_CHUNK: usize = 40;
 /// Cap downloaded images and total base64 bytes per chunk so WASM JSON/base64
 /// processing never approaches RefMD's 2-second CPU budget or 128 MiB byte cap.
 const MAX_IMAGES_PER_CHUNK: usize = 8;
@@ -470,13 +471,31 @@ pub fn synchronize_workspace_with_options<H: HostApi>(
     let mut state = load_workspace_state(host, workspace)?;
     let target_folder = normalize_folder_path(&config.target_folder);
 
-    // 1. Fetch remote documents (with authoritative tree hierarchy) or reuse
-    // cached snapshot during automatic multi-chunk continuation.
-    let mut snapshot = if is_continuation && let Some(cached) = cached_snapshot.take() {
-        cached
+    // 1. Fetch remote documents (with authoritative tree hierarchy) in
+    // resumable time-budgeted chunks, reusing the cached snapshot across
+    // automatic multi-chunk continuation.
+    let existing_snapshot = if is_continuation {
+        cached_snapshot.take()
     } else {
-        client.list_collection_documents(collection_id)?
+        None
     };
+    let mut snapshot =
+        client.list_collection_documents_budgeted(collection_id, existing_snapshot, || {
+            budget_exceeded(host, started_ms, budget_ms)
+        })?;
+    if !snapshot.listing_complete {
+        let fetched = snapshot.docs.len();
+        let estimated_total = snapshot.tree.len().max(fetched);
+        summary.remote_total = estimated_total;
+        summary.remaining = estimated_total.saturating_sub(fetched).max(1);
+        host.progress_set(
+            &crate::locale::t(lang, "progress.syncing"),
+            Some(fetched as u64),
+            Some(estimated_total as u64),
+        );
+        *cached_snapshot = Some(snapshot);
+        return Ok(summary);
+    }
 
     let mut all_remote_ids: BTreeSet<String> = snapshot.docs.keys().cloned().collect();
     for id in snapshot.tree.keys() {
@@ -486,6 +505,24 @@ pub fn synchronize_workspace_with_options<H: HostApi>(
     summary.remote_total = remote_total;
     state.last_remote_total = remote_total;
 
+    // If listing itself consumed the soft budget, yield immediately before
+    // loading local folders/documents so we stay well under the 60s sandbox cap.
+    if budget_exceeded(host, started_ms, budget_ms) {
+        summary.synced_total = state
+            .records_by_outline
+            .keys()
+            .filter(|id| all_remote_ids.contains(*id))
+            .count();
+        summary.remaining = remote_total.saturating_sub(summary.synced_total).max(1);
+        host.progress_set(
+            &crate::locale::t(lang, "progress.syncing"),
+            Some(summary.synced_total as u64),
+            Some(remote_total as u64),
+        );
+        *cached_snapshot = Some(snapshot);
+        return Ok(summary);
+    }
+
     // Fast path: if this is an image-only continuation chunk (all new remote docs
     // already imported and no push work), skip `folders_list` and `documents_list`.
     let has_unimported_remote = config.sync_mode.allows_pull()
@@ -494,8 +531,10 @@ pub fn synchronize_workspace_with_options<H: HostApi>(
                 && !state.excluded_outline_ids.contains(id)
                 && !snapshot.failed_tree_ids.contains(id)
         });
-    let image_only_continuation =
-        is_continuation && !has_unimported_remote && !config.sync_mode.allows_push();
+    let image_only_continuation = is_continuation
+        && snapshot.reconciled
+        && !has_unimported_remote
+        && !config.sync_mode.allows_push();
 
     let mut yielded = false;
 
@@ -512,8 +551,8 @@ pub fn synchronize_workspace_with_options<H: HostApi>(
             .map(|d| (d.document.clone(), d))
             .collect();
 
-        // 2. Clean up state records where remote or local side was deleted (skip on continuation).
-        if !is_continuation {
+        // 2. Clean up state records where remote or local side was deleted (once per sync).
+        if !snapshot.reconciled {
             let tracked_outline_ids: Vec<String> =
                 state.records_by_outline.keys().cloned().collect();
             for outline_id in tracked_outline_ids {
@@ -547,9 +586,9 @@ pub fn synchronize_workspace_with_options<H: HostApi>(
             }
         }
 
-        // 3. Reconcile already-linked documents present on both sides (skip on continuation).
+        // 3. Reconcile already-linked documents present on both sides (once per sync).
         // Never downloads images inline — Phase 4.5 handles all image downloads under budget.
-        let active_outline_ids: Vec<String> = if is_continuation {
+        let active_outline_ids: Vec<String> = if snapshot.reconciled {
             Vec::new()
         } else {
             state
@@ -562,6 +601,9 @@ pub fn synchronize_workspace_with_options<H: HostApi>(
                 .map(|(oid, _)| oid.clone())
                 .collect()
         };
+        if !snapshot.reconciled {
+            snapshot.reconciled = true;
+        }
 
         let active_total = active_outline_ids.len();
         for (idx, outline_id) in active_outline_ids.into_iter().enumerate() {

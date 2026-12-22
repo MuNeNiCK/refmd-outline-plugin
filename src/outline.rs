@@ -55,6 +55,12 @@ pub struct CollectionSnapshot {
     pub pending_image_docs: VecDeque<String>,
     pub pending_image_docs_initialized: bool,
     pub initial_image_docs_total: usize,
+    /// Next `documents.list` pagination offset when listing spans multiple chunks.
+    pub next_offset: usize,
+    /// Whether `documents.list` pagination has finished for this snapshot.
+    pub listing_complete: bool,
+    /// Whether Phase 2/3 cleanup & reconciliation have run for this snapshot.
+    pub reconciled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,39 +443,74 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
     }
 
     /// Lists all active (non-archived, non-deleted, non-template) documents in a
+    /// Lists all non-archived, non-deleted, non-template documents in a
     /// collection, combining `collections.documents` (authoritative parent-child
     /// tree) with paginated `documents.list`. Any tree node absent from
     /// `documents.list` is returned in `missing_tree_ids` for lazy `documents.info`
     /// fetching.
+    #[allow(dead_code)]
     pub fn list_collection_documents(
         &self,
         collection_id: &str,
     ) -> Result<CollectionSnapshot, Error> {
-        let tree = self.list_collection_tree(collection_id)?;
+        self.list_collection_documents_budgeted(collection_id, None, || false)
+    }
 
-        let mut by_id: BTreeMap<String, OutlineDocument> = BTreeMap::new();
-        let mut offset = 0usize;
+    /// Resumable, time-budgeted variant of [`Self::list_collection_documents`].
+    ///
+    /// Fetches `collections.documents` once (if `existing` is `None`), then
+    /// paginates `documents.list` starting from `snapshot.next_offset`,
+    /// checking `should_stop()` before each additional page so large or slow
+    /// collections never exceed RefMD's 60-second sandbox deadline.
+    pub fn list_collection_documents_budgeted<F: FnMut() -> bool>(
+        &self,
+        collection_id: &str,
+        existing: Option<CollectionSnapshot>,
+        mut should_stop: F,
+    ) -> Result<CollectionSnapshot, Error> {
+        let mut snapshot = match existing {
+            Some(snap) => {
+                if snap.listing_complete {
+                    return Ok(snap);
+                }
+                snap
+            }
+            None => {
+                let tree = self.list_collection_tree(collection_id)?;
+                CollectionSnapshot {
+                    tree,
+                    listing_complete: false,
+                    ..CollectionSnapshot::default()
+                }
+            }
+        };
 
-        for _ in 0..MAX_PAGES {
+        let mut reached_end = false;
+
+        for pages_this_chunk in 0..MAX_PAGES {
+            if pages_this_chunk > 0 && should_stop() {
+                break;
+            }
             let resp: DocumentsListResponse = self.post_rpc(
                 "documents.list",
                 &json!({
                     "collectionId": collection_id,
                     "limit": PAGE_LIMIT,
-                    "offset": offset,
+                    "offset": snapshot.next_offset,
                     "sort": "createdAt",
                     "direction": "ASC",
                 }),
             )?;
             let count = resp.data.len();
             if count == 0 {
+                reached_end = true;
                 break;
             }
             for item in resp.data {
                 if let Some(doc) = item.into_document()
                     && doc.is_active()
                 {
-                    by_id.entry(doc.id.clone()).or_insert(doc);
+                    snapshot.docs.entry(doc.id.clone()).or_insert(doc);
                 }
             }
             let page_limit = resp
@@ -477,35 +518,31 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
                 .and_then(|p| p.limit)
                 .filter(|&v| v > 0)
                 .unwrap_or(PAGE_LIMIT);
+            snapshot.next_offset += count;
             if count < page_limit {
+                reached_end = true;
                 break;
             }
-            offset += count;
         }
 
-        // Overlay authoritative parent relationships from `collections.documents`
-        // (including root moves where `entry.parent_id` is `None`) and record any
-        // tree node missing from `documents.list` for lazy fetching.
-        let mut missing: Vec<(usize, String)> = Vec::new();
-        for (doc_id, entry) in &tree {
-            if let Some(doc) = by_id.get_mut(doc_id) {
-                doc.parent_document_id = entry.parent_id.clone();
-            } else {
-                missing.push((entry.depth, doc_id.clone()));
+        if reached_end || snapshot.next_offset >= MAX_PAGES * PAGE_LIMIT {
+            // Overlay authoritative parent relationships from `collections.documents`
+            // (including root moves where `entry.parent_id` is `None`) and record any
+            // tree node missing from `documents.list` for lazy fetching.
+            let mut missing: Vec<(usize, String)> = Vec::new();
+            for (doc_id, entry) in &snapshot.tree {
+                if let Some(doc) = snapshot.docs.get_mut(doc_id) {
+                    doc.parent_document_id = entry.parent_id.clone();
+                } else {
+                    missing.push((entry.depth, doc_id.clone()));
+                }
             }
+            missing.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            snapshot.missing_tree_ids = missing.into_iter().map(|(_, id)| id).collect();
+            snapshot.listing_complete = true;
         }
-        missing.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let missing_tree_ids = missing.into_iter().map(|(_, id)| id).collect();
 
-        Ok(CollectionSnapshot {
-            docs: by_id,
-            tree,
-            missing_tree_ids,
-            failed_tree_ids: BTreeSet::new(),
-            pending_image_docs: VecDeque::new(),
-            pending_image_docs_initialized: false,
-            initial_image_docs_total: 0,
-        })
+        Ok(snapshot)
     }
 
     /// Creates a new document in Outline via `POST /api/documents.create`.
