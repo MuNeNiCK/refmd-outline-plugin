@@ -1,7 +1,7 @@
 //! Markdown image parser and rewriter for Outline Wiki attachments
 //! (`/api/attachments.redirect?id=<uuid>`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use refmd_sdk::host::CreateAttachment;
 
@@ -288,22 +288,36 @@ pub fn localize_known_outline_images(
     out
 }
 
+/// Returns all Outline attachment UUIDs referenced in `markdown`.
+pub fn outline_attachment_ids_in(markdown: &str, outline_base_url: &str) -> Vec<String> {
+    find_markdown_images(markdown)
+        .into_iter()
+        .filter_map(|span| extract_outline_attachment_id(&span.dest, outline_base_url))
+        .collect()
+}
+
 /// Returns `true` if `markdown` references at least one Outline attachment
-/// image that is not yet recorded in `imported_attachments`.
+/// image that is neither in `imported_attachments` nor in `skipped_attachments`.
 pub fn has_unimported_outline_images(
     markdown: &str,
     outline_base_url: &str,
     imported_attachments: &BTreeMap<String, String>,
+    skipped_attachments: &BTreeSet<String>,
 ) -> bool {
     find_markdown_images(markdown).into_iter().any(|span| {
-        extract_outline_attachment_id(&span.dest, outline_base_url)
-            .is_some_and(|att_id| !imported_attachments.contains_key(&att_id))
+        extract_outline_attachment_id(&span.dest, outline_base_url).is_some_and(|att_id| {
+            !imported_attachments.contains_key(&att_id) && !skipped_attachments.contains(&att_id)
+        })
     })
 }
 
 /// Downloads any Outline images referenced in `markdown` that are not yet in
-/// `imported_attachments`, attaches them to `refmd_doc_id` via `attachment.create`,
-/// and rewrites their Markdown destinations to RefMD's attachment URLs.
+/// `imported_attachments` or `skipped_attachments`, attaches them to
+/// `refmd_doc_id` via `attachment.create`, and rewrites their Markdown
+/// destinations to RefMD's attachment URLs.
+///
+/// Failed attachment IDs are inserted into `skipped_attachments` so subsequent
+/// chunks never retry them infinitely.
 ///
 /// Stops downloading further images if `should_stop()` returns `true` (leaving
 /// remaining images untouched for the next chunk).
@@ -315,6 +329,7 @@ pub fn import_outline_images_budgeted<H: HostApi, F: FnMut() -> bool>(
     refmd_doc_id: &str,
     markdown: &str,
     imported_attachments: &mut BTreeMap<String, String>,
+    skipped_attachments: &mut BTreeSet<String>,
     mut should_stop: F,
 ) -> (String, usize, usize, bool) {
     let spans = find_markdown_images(markdown);
@@ -334,6 +349,8 @@ pub fn import_outline_images_budgeted<H: HostApi, F: FnMut() -> bool>(
         if let Some(att_id) = extract_outline_attachment_id(&span.dest, outline_base_url) {
             if let Some(local_url) = imported_attachments.get(&att_id) {
                 out.push_str(&format!("![{}]({local_url})", span.alt));
+            } else if skipped_attachments.contains(&att_id) {
+                out.push_str(&markdown[span.start..span.end]);
             } else if should_stop() {
                 had_more = true;
                 out.push_str(&markdown[span.start..span.end]);
@@ -357,6 +374,7 @@ pub fn import_outline_images_budgeted<H: HostApi, F: FnMut() -> bool>(
                         }
                     }
                     Err(_) => {
+                        skipped_attachments.insert(att_id);
                         failed_count += 1;
                         out.push_str(&markdown[span.start..span.end]);
                     }
@@ -380,12 +398,14 @@ pub fn import_outline_images<H: HostApi>(
     markdown: &str,
     imported_attachments: &mut BTreeMap<String, String>,
 ) -> (String, usize, usize) {
+    let mut skipped = BTreeSet::new();
     let (out, ok, err, _) = import_outline_images_budgeted(
         host,
         client,
         refmd_doc_id,
         markdown,
         imported_attachments,
+        &mut skipped,
         || false,
     );
     (out, ok, err)

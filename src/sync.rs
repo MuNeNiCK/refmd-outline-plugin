@@ -13,11 +13,12 @@ use crate::config::{
 use crate::host_bridge::{HostApi, data_get, data_set, save_text_if_changed};
 use crate::images::{
     has_unimported_outline_images, import_outline_images, import_outline_images_budgeted,
-    localize_known_outline_images, restore_outline_image_urls,
+    localize_known_outline_images, outline_attachment_ids_in, restore_outline_image_urls,
 };
 use crate::merge::{content_hash, merge_three_way, normalize_newlines};
 use crate::outline::{
-    CreateOutlineDoc, OutlineClient, OutlineDocument, OutlineTreeEntry, UpdateOutlineDoc,
+    CollectionSnapshot, CreateOutlineDoc, OutlineClient, OutlineDocument, OutlineTreeEntry,
+    UpdateOutlineDoc,
 };
 
 /// Soft wall-clock budget per sync chunk (35 seconds, safely below RefMD's
@@ -322,6 +323,7 @@ fn build_record_and_meta(
         // and fast even for collections with hundreds of documents.
         base_text: None,
         imported_attachments,
+        skipped_attachments: BTreeSet::new(),
     };
 
     let meta = DocumentLinkMeta {
@@ -349,12 +351,30 @@ pub fn synchronize_workspace<H: HostApi>(
     config: &OutlineConfig,
     lang: &str,
 ) -> Result<SyncSummary, Error> {
+    let mut cache = None;
+    synchronize_workspace_with_cache(host, client, workspace, config, lang, &mut cache, false)
+}
+
+/// Synchronizes `workspace` with the configured Outline collection, optionally
+/// reusing a cached `CollectionSnapshot` and skipping Phase 3 full rescanning
+/// on automatic continuation chunks.
+pub fn synchronize_workspace_with_cache<H: HostApi>(
+    host: &H,
+    client: &OutlineClient<'_, H>,
+    workspace: &str,
+    config: &OutlineConfig,
+    lang: &str,
+    cached_snapshot: &mut Option<CollectionSnapshot>,
+    is_continuation: bool,
+) -> Result<SyncSummary, Error> {
     let collection_id = config.collection_id.trim();
     if collection_id.is_empty() {
         return Err(Error::invalid("No target Outline collection configured"));
     }
 
-    host.progress_set(&crate::locale::t(lang, "progress.fetching"), None, None);
+    if !is_continuation {
+        host.progress_set(&crate::locale::t(lang, "progress.fetching"), None, None);
+    }
 
     let started_ms = host.time_now().unwrap_or(0);
     let mut dirty_since_checkpoint = 0usize;
@@ -369,10 +389,16 @@ pub fn synchronize_workspace<H: HostApi>(
         let _ = folders.ensure_path(host, workspace, &target_folder)?;
     }
 
-    // 1. Fetch remote documents (with authoritative tree hierarchy) and local Markdown documents.
-    let snapshot = client.list_collection_documents(collection_id)?;
+    // 1. Fetch remote documents (with authoritative tree hierarchy) or reuse
+    // cached snapshot during automatic multi-chunk continuation.
+    let snapshot = if is_continuation && let Some(cached) = cached_snapshot.take() {
+        cached
+    } else {
+        client.list_collection_documents(collection_id)?
+    };
     let mut remote_by_id = snapshot.docs;
     let tree = snapshot.tree;
+    let missing_tree_ids = snapshot.missing_tree_ids;
     let mut all_remote_ids: BTreeSet<String> = remote_by_id.keys().cloned().collect();
     for id in tree.keys() {
         all_remote_ids.insert(id.clone());
@@ -388,45 +414,53 @@ pub fn synchronize_workspace<H: HostApi>(
         .map(|d| (d.document.clone(), d))
         .collect();
 
-    // 2. Clean up state records where remote or local side was deleted.
-    let tracked_outline_ids: Vec<String> = state.records_by_outline.keys().cloned().collect();
-    for outline_id in tracked_outline_ids {
-        let Some(rec) = state.records_by_outline.get(&outline_id).cloned() else {
-            continue;
-        };
-        if rec.collection_id != collection_id && !rec.collection_id.is_empty() {
-            continue;
-        }
-        let has_local = local_by_id.contains_key(&rec.refmd_id);
-        let has_remote = all_remote_ids.contains(&outline_id);
+    // 2. Clean up state records where remote or local side was deleted (skip on continuation).
+    if !is_continuation {
+        let tracked_outline_ids: Vec<String> = state.records_by_outline.keys().cloned().collect();
+        for outline_id in tracked_outline_ids {
+            let Some(rec) = state.records_by_outline.get(&outline_id).cloned() else {
+                continue;
+            };
+            if rec.collection_id != collection_id && !rec.collection_id.is_empty() {
+                continue;
+            }
+            let has_local = local_by_id.contains_key(&rec.refmd_id);
+            let has_remote = all_remote_ids.contains(&outline_id);
 
-        match (has_local, has_remote) {
-            (false, _) => {
-                state.records_by_outline.remove(&outline_id);
-                // In PullOnly mode Outline is the source of truth, so locally deleted
-                // documents should be re-imported on the next sync rather than blacklisted.
-                if config.sync_mode != SyncMode::PullOnly {
-                    state.excluded_outline_ids.insert(outline_id);
+            match (has_local, has_remote) {
+                (false, _) => {
+                    state.records_by_outline.remove(&outline_id);
+                    // In PullOnly mode Outline is the source of truth, so locally deleted
+                    // documents should be re-imported on the next sync rather than blacklisted.
+                    if config.sync_mode != SyncMode::PullOnly {
+                        state.excluded_outline_ids.insert(outline_id);
+                    }
                 }
+                (true, false) => {
+                    state.records_by_outline.remove(&outline_id);
+                    state.excluded_refmd_ids.insert(rec.refmd_id.clone());
+                    let _ = host
+                        .data_set_raw(&DataPlace::Document(rec.refmd_id), &serde_json::Value::Null);
+                    summary.unlinked_remote_deleted += 1;
+                }
+                (true, true) => {}
             }
-            (true, false) => {
-                state.records_by_outline.remove(&outline_id);
-                state.excluded_refmd_ids.insert(rec.refmd_id.clone());
-                let _ =
-                    host.data_set_raw(&DataPlace::Document(rec.refmd_id), &serde_json::Value::Null);
-                summary.unlinked_remote_deleted += 1;
-            }
-            (true, true) => {}
         }
     }
 
     // 3. Reconcile already-linked documents present on both sides.
-    let active_outline_ids: Vec<String> = state
-        .records_by_outline
-        .iter()
-        .filter(|(oid, _)| all_remote_ids.contains(*oid))
-        .map(|(oid, _)| oid.clone())
-        .collect();
+    // On continuation chunks, Phase 3 already completed in Chunk 1 so we jump
+    // directly to remaining new documents (Phase 4) and pending images (Phase 4.5).
+    let active_outline_ids: Vec<String> = if is_continuation {
+        Vec::new()
+    } else {
+        state
+            .records_by_outline
+            .iter()
+            .filter(|(oid, _)| all_remote_ids.contains(*oid))
+            .map(|(oid, _)| oid.clone())
+            .collect()
+    };
 
     let mut yielded = false;
     let active_total = active_outline_ids.len();
@@ -458,6 +492,31 @@ pub fn synchronize_workspace<H: HostApi>(
         let Some(remote) = remote_by_id.get(&outline_id).cloned() else {
             continue;
         };
+
+        // Fast path in PullOnly mode: if remote metadata (revision, updatedAt,
+        // title, parent) is unchanged and the local folder already matches,
+        // skip loading full local document text altogether.
+        if config.sync_mode == SyncMode::PullOnly
+            && remote.revision == rec.last_revision
+            && remote.updated_at == rec.last_updated_at
+            && remote.title == rec.base_title
+            && remote.parent_document_id == rec.parent_outline_id
+        {
+            let desired_folder =
+                outline_target_folder_for(&remote, &remote_by_id, &tree, &target_folder);
+            if ensure_doc_folder(
+                host,
+                workspace,
+                &mut folders,
+                &local_by_id,
+                &rec.refmd_id,
+                &desired_folder,
+            )? {
+                summary.pulled += 1;
+            }
+            continue;
+        }
+
         host.progress_set(
             &crate::locale::t_with(lang, "progress.syncing_doc", &[("title", &remote.title)]),
             Some(idx as u64 + 1),
@@ -875,6 +934,7 @@ pub fn synchronize_workspace<H: HostApi>(
                     &remote_norm,
                     client.base_url(),
                     &rec.imported_attachments,
+                    &rec.skipped_attachments,
                 ) {
                     docs_with_pending_images.push(oid.clone());
                 }
@@ -911,6 +971,7 @@ pub fn synchronize_workspace<H: HostApi>(
                 };
                 let local_norm = normalize_newlines(&local_doc.text);
                 let mut imported_map = rec.imported_attachments.clone();
+                let mut skipped_set = rec.skipped_attachments.clone();
                 let mut local_img_count = chunk_images;
                 let (rewritten, img_ok, img_err, had_more) = import_outline_images_budgeted(
                     host,
@@ -918,6 +979,7 @@ pub fn synchronize_workspace<H: HostApi>(
                     &rec.refmd_id,
                     &local_norm,
                     &mut imported_map,
+                    &mut skipped_set,
                     || {
                         let stop = budget_exceeded(host, started_ms)
                             || local_img_count >= MAX_IMAGES_PER_CHUNK;
@@ -930,15 +992,35 @@ pub fn synchronize_workspace<H: HostApi>(
                 chunk_images += img_ok + img_err;
                 summary.images_imported += img_ok;
                 summary.images_failed += img_err;
-                if img_ok > 0 {
-                    save_text_if_changed(host, &rec.refmd_id, &rewritten)?;
-                    let (new_rec, meta) = build_record_and_meta(
+
+                // If local text no longer references an Outline image URL that
+                // still appears in remote text, mark those remote-only IDs as
+                // skipped so Phase 4.5 never loops over this document again.
+                if img_ok == 0 && img_err == 0 && !had_more {
+                    let remote_norm = normalize_newlines(&remote.text);
+                    for att_id in outline_attachment_ids_in(&remote_norm, client.base_url()) {
+                        if !imported_map.contains_key(&att_id) {
+                            skipped_set.insert(att_id);
+                        }
+                    }
+                }
+
+                let skipped_changed = skipped_set != rec.skipped_attachments;
+                if img_ok > 0 || img_err > 0 || skipped_changed {
+                    let synced_text = if img_ok > 0 {
+                        save_text_if_changed(host, &rec.refmd_id, &rewritten)?;
+                        &rewritten
+                    } else {
+                        &local_norm
+                    };
+                    let (mut new_rec, meta) = build_record_and_meta(
                         &rec.refmd_id,
                         &remote,
                         &local_doc.title,
-                        &rewritten,
+                        synced_text,
                         imported_map,
                     );
+                    new_rec.skipped_attachments = skipped_set;
                     write_doc_meta(host, &rec.refmd_id, &meta);
                     state.records_by_outline.insert(oid, new_rec);
                     state.last_sync_ms = host.time_now().unwrap_or(state.last_sync_ms);
@@ -1064,6 +1146,15 @@ pub fn synchronize_workspace<H: HostApi>(
         .count();
     state.last_sync_ms = host.time_now().unwrap_or(state.last_sync_ms);
     save_workspace_state(host, workspace, &state)?;
+    if summary.has_more() {
+        *cached_snapshot = Some(CollectionSnapshot {
+            docs: remote_by_id,
+            tree,
+            missing_tree_ids,
+        });
+    } else {
+        *cached_snapshot = None;
+    }
     host.progress_set("", None, None);
     Ok(summary)
 }

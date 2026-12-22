@@ -241,6 +241,11 @@ pub struct SyncedDocRecord {
     /// Outline attachment URLs cleanly.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub imported_attachments: BTreeMap<String, String>,
+    /// Outline attachment UUIDs that permanently failed to download (e.g. 404 /
+    /// missing permission) or were removed locally, so image sync never loops
+    /// infinitely retrying them. Cleared on "Reset sync state".
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub skipped_attachments: BTreeSet<String>,
 }
 
 impl SyncedDocRecord {

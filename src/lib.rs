@@ -19,8 +19,8 @@ use crate::config::{
     sanitize_api_token, save_api_token, save_config, save_workspace_state,
 };
 use crate::host_bridge::{HostApi, SdkHost};
-use crate::outline::OutlineClient;
-use crate::sync::synchronize_workspace;
+use crate::outline::{CollectionSnapshot, OutlineClient};
+use crate::sync::{synchronize_workspace, synchronize_workspace_with_cache};
 
 refmd_sdk::manifest!(include_str!("../manifest.json"));
 
@@ -54,6 +54,11 @@ pub struct OutlinePlugin {
     language: String,
     active_workspace: Option<String>,
     settings_views: BTreeMap<String, SettingsDraft>,
+    /// Cached remote collection snapshot reused across automatic continuation
+    /// chunks so chunk 2..N don't re-fetch `collections.documents`/`documents.list`
+    /// or rescan all already-synced documents from the beginning.
+    cached_snapshot: Option<(String, String, CollectionSnapshot)>,
+    command_continuing: bool,
 }
 
 impl Plugin for OutlinePlugin {
@@ -159,13 +164,58 @@ impl OutlinePlugin {
             return Err(Error::invalid(msg));
         }
         let client = self.client_for(host, Some(&ws), &cfg, None)?;
-        let summary = synchronize_workspace(host, &client, &ws, &cfg, self.lang())?;
+        let is_continuation = self.command_continuing;
+        let mut cache = self.take_cached_snapshot(&ws, &cfg.collection_id, is_continuation);
+        let summary = match synchronize_workspace_with_cache(
+            host,
+            &client,
+            &ws,
+            &cfg,
+            self.lang(),
+            &mut cache,
+            is_continuation,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                self.command_continuing = false;
+                self.cached_snapshot = None;
+                return Err(err);
+            }
+        };
         if summary.has_more() {
+            self.command_continuing = true;
+            if let Some(snap) = cache {
+                self.cached_snapshot = Some((ws, cfg.collection_id, snap));
+            }
             return Ok(json!({ "continue": true, "delay_ms": 100 }));
         }
+        self.command_continuing = false;
+        self.cached_snapshot = None;
         let msg = self.format_sync_summary(&summary);
         self.notify_best_effort(host, &msg);
         Ok(Value::Null)
+    }
+
+    fn take_cached_snapshot(
+        &mut self,
+        workspace: &str,
+        collection_id: &str,
+        is_continuation: bool,
+    ) -> Option<CollectionSnapshot> {
+        if !is_continuation {
+            self.cached_snapshot = None;
+            return None;
+        }
+        let matches = self
+            .cached_snapshot
+            .as_ref()
+            .is_some_and(|(w, c, _)| w == workspace && c == collection_id);
+        if matches {
+            self.cached_snapshot.take().map(|(_, _, snap)| snap)
+        } else {
+            self.cached_snapshot = None;
+            None
+        }
     }
 
     fn handle_view_open<H: HostApi>(&mut self, host: &H, params: &Value) -> Result<Value, Error> {
@@ -372,6 +422,8 @@ impl OutlinePlugin {
                     Ok(()) => {
                         draft.continuing = false;
                         draft.continue_until_ms = 0;
+                        self.command_continuing = false;
+                        self.cached_snapshot = None;
                         draft.status_kind = "ok".to_owned();
                         draft.status_message = locale::t(&lang, "settings.state_reset");
                     }
@@ -384,14 +436,16 @@ impl OutlinePlugin {
             "btn-stop-sync" if event_type == "click" => {
                 draft.continuing = false;
                 draft.continue_until_ms = 0;
+                self.command_continuing = false;
+                self.cached_snapshot = None;
                 draft.status_kind = "ok".to_owned();
                 draft.status_message = locale::t(&lang, "settings.sync_stopped");
             }
             "btn-sync-now" if event_type == "click" => {
-                self.run_settings_sync_chunk(host, &mut draft, &lang);
+                self.run_settings_sync_chunk(host, &mut draft, &lang, false);
             }
             "sync-continue" if event_type == "end" && draft.continuing => {
-                self.run_settings_sync_chunk(host, &mut draft, &lang);
+                self.run_settings_sync_chunk(host, &mut draft, &lang, true);
             }
             _ if event_type == "change" => {
                 if let Err(err) = Self::persist_draft(host, &mut draft) {
@@ -407,7 +461,15 @@ impl OutlinePlugin {
         self.settings_views.insert(key.to_owned(), draft);
     }
 
-    fn run_settings_sync_chunk<H: HostApi>(&self, host: &H, draft: &mut SettingsDraft, lang: &str) {
+    fn run_settings_sync_chunk<H: HostApi>(
+        &mut self,
+        host: &H,
+        draft: &mut SettingsDraft,
+        lang: &str,
+        is_continuation: bool,
+    ) {
+        let mut cache = None;
+        let mut resolved_ws = String::new();
         let res = (|| -> Result<sync::SyncSummary, Error> {
             let typed_token = Self::persist_draft(host, draft)?;
             if draft.config.collection_id.trim().is_empty() {
@@ -418,8 +480,18 @@ impl OutlinePlugin {
                 .clone()
                 .or_else(|| self.resolve_workspace(host, &Value::Null))
                 .ok_or_else(|| Error::invalid(locale::t(lang, "error.missing_workspace")))?;
+            resolved_ws = ws.clone();
+            cache = self.take_cached_snapshot(&ws, &draft.config.collection_id, is_continuation);
             let client = self.client_for(host, Some(&ws), &draft.config, typed_token.as_deref())?;
-            synchronize_workspace(host, &client, &ws, &draft.config, lang)
+            synchronize_workspace_with_cache(
+                host,
+                &client,
+                &ws,
+                &draft.config,
+                lang,
+                &mut cache,
+                is_continuation,
+            )
         })();
         match res {
             Ok(summary) => {
@@ -427,9 +499,14 @@ impl OutlinePlugin {
                 if summary.has_more() {
                     draft.continuing = true;
                     draft.continue_until_ms = host.time_now().unwrap_or(0).saturating_add(500);
+                    if let Some(snap) = cache {
+                        self.cached_snapshot =
+                            Some((resolved_ws, draft.config.collection_id.clone(), snap));
+                    }
                 } else {
                     draft.continuing = false;
                     draft.continue_until_ms = 0;
+                    self.cached_snapshot = None;
                     self.notify_best_effort(host, &msg);
                 }
                 draft.status_kind = "ok".to_owned();
@@ -438,6 +515,7 @@ impl OutlinePlugin {
             Err(err) => {
                 draft.continuing = false;
                 draft.continue_until_ms = 0;
+                self.cached_snapshot = None;
                 draft.status_kind = "err".to_owned();
                 draft.status_message = err.message;
             }
@@ -1953,5 +2031,44 @@ mod tests {
 
         let s4 = synchronize_workspace(&host, &client, "ws1", &bidi_cfg, "en").unwrap();
         assert_eq!(s4.created_local, 1);
+    }
+
+    #[test]
+    fn failed_images_are_skipped_and_continuation_completes_without_infinite_loop() {
+        let host = MockHost::new();
+        host.add_remote_doc(
+            "d-broken",
+            "col-eng",
+            None,
+            "Broken Images",
+            "![missing](/api/attachments.redirect?id=missing-404)",
+        );
+
+        let cfg = OutlineConfig {
+            base_url: "https://wiki.example.com".into(),
+            collection_id: "col-eng".into(),
+            target_folder: "Outline".into(),
+            sync_mode: SyncMode::PullOnly,
+            ..OutlineConfig::default()
+        };
+        let client = OutlineClient::new(&host, cfg.base_url.clone(), "ol_api_secret");
+
+        // First sync imports the document and attempts the 404 image once -> recorded as skipped.
+        let mut cache = None;
+        let first =
+            synchronize_workspace_with_cache(&host, &client, "ws1", &cfg, "en", &mut cache, false)
+                .unwrap();
+        assert_eq!(first.created_local, 1);
+        assert_eq!(first.images_failed, 1);
+        assert_eq!(first.remaining_images, 0);
+        assert!(!first.has_more());
+
+        // Second sync must NOT retry the 404 image again!
+        let second =
+            synchronize_workspace_with_cache(&host, &client, "ws1", &cfg, "en", &mut cache, false)
+                .unwrap();
+        assert_eq!(second.images_failed, 0);
+        assert_eq!(second.remaining_images, 0);
+        assert!(!second.has_more());
     }
 }
