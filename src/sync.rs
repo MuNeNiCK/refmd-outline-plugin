@@ -21,12 +21,16 @@ use crate::outline::{
     UpdateOutlineDoc,
 };
 
-/// Soft wall-clock budget per sync chunk (35 seconds, safely below RefMD's
+/// Soft wall-clock budget per sync chunk (25 seconds, safely below RefMD's
 /// untouched 60-second sandbox deadline).
-const SYNC_TIME_BUDGET_MS: u64 = 35_000;
-/// Cap downloaded images per chunk so cumulative `attachment.create` payloads
-/// stay well below RefMD's 128 MiB per-request host call byte limit.
-const MAX_IMAGES_PER_CHUNK: usize = 25;
+const SYNC_TIME_BUDGET_MS: u64 = 25_000;
+/// Cap newly imported documents per chunk so WASM CPU stays well under RefMD's
+/// 2-second per-request CPU budget.
+const MAX_DOCS_PER_CHUNK: usize = 80;
+/// Cap downloaded images and total base64 bytes per chunk so WASM JSON/base64
+/// processing never approaches RefMD's 2-second CPU budget or 128 MiB byte cap.
+const MAX_IMAGES_PER_CHUNK: usize = 8;
+const MAX_IMAGE_BYTES_PER_CHUNK: usize = 6 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: usize = 20;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -820,7 +824,7 @@ pub fn synchronize_workspace_with_cache<H: HostApi>(
                 .count();
             let progress_total = remote_total.max(already_synced_count + import_total);
             for (idx, remote_id) in new_remote_ids.into_iter().enumerate() {
-                if budget_exceeded(host, started_ms) {
+                if idx >= MAX_DOCS_PER_CHUNK || budget_exceeded(host, started_ms) {
                     summary.remaining += import_total - idx;
                     yielded = true;
                     break;
@@ -945,8 +949,12 @@ pub fn synchronize_workspace_with_cache<H: HostApi>(
         } else if !docs_with_pending_images.is_empty() {
             let img_docs_total = docs_with_pending_images.len();
             let mut chunk_images = 0usize;
+            let mut chunk_bytes = 0usize;
             for (idx, oid) in docs_with_pending_images.into_iter().enumerate() {
-                if budget_exceeded(host, started_ms) || chunk_images >= MAX_IMAGES_PER_CHUNK {
+                if budget_exceeded(host, started_ms)
+                    || chunk_images >= MAX_IMAGES_PER_CHUNK
+                    || chunk_bytes >= MAX_IMAGE_BYTES_PER_CHUNK
+                {
                     summary.remaining_images += img_docs_total - idx;
                     yielded = true;
                     break;
@@ -973,23 +981,26 @@ pub fn synchronize_workspace_with_cache<H: HostApi>(
                 let mut imported_map = rec.imported_attachments.clone();
                 let mut skipped_set = rec.skipped_attachments.clone();
                 let mut local_img_count = chunk_images;
-                let (rewritten, img_ok, img_err, had_more) = import_outline_images_budgeted(
-                    host,
-                    client,
-                    &rec.refmd_id,
-                    &local_norm,
-                    &mut imported_map,
-                    &mut skipped_set,
-                    || {
-                        let stop = budget_exceeded(host, started_ms)
-                            || local_img_count >= MAX_IMAGES_PER_CHUNK;
-                        if !stop {
-                            local_img_count += 1;
-                        }
-                        stop
-                    },
-                );
+                let (rewritten, img_ok, img_err, doc_bytes, had_more) =
+                    import_outline_images_budgeted(
+                        host,
+                        client,
+                        &rec.refmd_id,
+                        &local_norm,
+                        &mut imported_map,
+                        &mut skipped_set,
+                        |so_far_bytes| {
+                            let stop = budget_exceeded(host, started_ms)
+                                || local_img_count >= MAX_IMAGES_PER_CHUNK
+                                || (chunk_bytes + so_far_bytes) >= MAX_IMAGE_BYTES_PER_CHUNK;
+                            if !stop {
+                                local_img_count += 1;
+                            }
+                            stop
+                        },
+                    );
                 chunk_images += img_ok + img_err;
+                chunk_bytes += doc_bytes;
                 summary.images_imported += img_ok;
                 summary.images_failed += img_err;
 

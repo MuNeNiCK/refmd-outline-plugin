@@ -426,15 +426,18 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
                     "Outline attachment {attachment_id} returned empty body"
                 )));
             };
-            let decoded = STANDARD
-                .decode(&b64)
-                .map_err(|e| Error::failed(format!("invalid base64 attachment body: {e}")))?;
-            if decoded.is_empty() || decoded.len() > MAX_ATTACHMENT_BYTES {
+            let approx_bytes = (b64.len() / 4) * 3;
+            if approx_bytes == 0 || approx_bytes > MAX_ATTACHMENT_BYTES {
                 return Err(Error::failed(format!(
-                    "Outline attachment {attachment_id} size out of bounds ({} bytes)",
-                    decoded.len()
+                    "Outline attachment {attachment_id} size out of bounds ({approx_bytes} bytes)"
                 )));
             }
+            // Only decode the first 258 bytes (344 base64 chars) for magic-byte
+            // sniffing instead of decoding multi-megabyte attachments in WASM.
+            let prefix_len = (b64.len().min(344) / 4) * 4;
+            let head_bytes = STANDARD
+                .decode(&b64[..prefix_len])
+                .map_err(|e| Error::failed(format!("invalid base64 attachment body: {e}")))?;
 
             let raw_ct = header_value(&response.headers, "content-type")
                 .map(|ct| {
@@ -453,7 +456,7 @@ impl<'a, H: HostApi> OutlineClient<'a, H> {
 
             let media_type = if raw_ct.starts_with("image/") {
                 raw_ct
-            } else if let Some(sniffed) = sniff_image_media_type(&decoded) {
+            } else if let Some(sniffed) = sniff_image_media_type(&head_bytes) {
                 sniffed.to_owned()
             } else if !raw_ct.is_empty() && raw_ct != "application/octet-stream" {
                 raw_ct

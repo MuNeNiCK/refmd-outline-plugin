@@ -322,8 +322,8 @@ pub fn has_unimported_outline_images(
 /// Stops downloading further images if `should_stop()` returns `true` (leaving
 /// remaining images untouched for the next chunk).
 ///
-/// Returns `(rewritten_markdown, newly_imported_count, failed_count, had_more)`.
-pub fn import_outline_images_budgeted<H: HostApi, F: FnMut() -> bool>(
+/// Returns `(rewritten_markdown, newly_imported_count, failed_count, bytes_transferred, had_more)`.
+pub fn import_outline_images_budgeted<H: HostApi, F: FnMut(usize) -> bool>(
     host: &H,
     client: &OutlineClient<'_, H>,
     refmd_doc_id: &str,
@@ -331,10 +331,10 @@ pub fn import_outline_images_budgeted<H: HostApi, F: FnMut() -> bool>(
     imported_attachments: &mut BTreeMap<String, String>,
     skipped_attachments: &mut BTreeSet<String>,
     mut should_stop: F,
-) -> (String, usize, usize, bool) {
+) -> (String, usize, usize, usize, bool) {
     let spans = find_markdown_images(markdown);
     if spans.is_empty() {
-        return (markdown.to_owned(), 0, 0, false);
+        return (markdown.to_owned(), 0, 0, 0, false);
     }
 
     let outline_base_url = client.base_url();
@@ -342,6 +342,7 @@ pub fn import_outline_images_budgeted<H: HostApi, F: FnMut() -> bool>(
     let mut cursor = 0usize;
     let mut imported_count = 0usize;
     let mut failed_count = 0usize;
+    let mut bytes_transferred = 0usize;
     let mut had_more = false;
 
     for span in spans {
@@ -351,19 +352,22 @@ pub fn import_outline_images_budgeted<H: HostApi, F: FnMut() -> bool>(
                 out.push_str(&format!("![{}]({local_url})", span.alt));
             } else if skipped_attachments.contains(&att_id) {
                 out.push_str(&markdown[span.start..span.end]);
-            } else if should_stop() {
+            } else if should_stop(bytes_transferred) {
                 had_more = true;
                 out.push_str(&markdown[span.start..span.end]);
             } else {
                 match client.download_attachment(&att_id).and_then(|dl| {
+                    let b64_len = dl.content_base64.len();
                     host.attachment_create(&CreateAttachment {
                         document: refmd_doc_id.to_owned(),
                         name: dl.filename,
                         media_type: dl.media_type,
                         content: dl.content_base64,
                     })
+                    .map(|created| (created, b64_len))
                 }) {
-                    Ok(created) => {
+                    Ok((created, b64_len)) => {
+                        bytes_transferred += b64_len;
                         if let Some(local_url) = extract_url_from_attachment_link(&created.link) {
                             imported_attachments.insert(att_id, local_url.clone());
                             out.push_str(&format!("![{}]({local_url})", span.alt));
@@ -387,7 +391,13 @@ pub fn import_outline_images_budgeted<H: HostApi, F: FnMut() -> bool>(
     }
 
     out.push_str(&markdown[cursor..]);
-    (out, imported_count, failed_count, had_more)
+    (
+        out,
+        imported_count,
+        failed_count,
+        bytes_transferred,
+        had_more,
+    )
 }
 
 /// Convenience wrapper without an early-stop callback.
@@ -399,14 +409,14 @@ pub fn import_outline_images<H: HostApi>(
     imported_attachments: &mut BTreeMap<String, String>,
 ) -> (String, usize, usize) {
     let mut skipped = BTreeSet::new();
-    let (out, ok, err, _) = import_outline_images_budgeted(
+    let (out, ok, err, _, _) = import_outline_images_budgeted(
         host,
         client,
         refmd_doc_id,
         markdown,
         imported_attachments,
         &mut skipped,
-        || false,
+        |_| false,
     );
     (out, ok, err)
 }

@@ -2,7 +2,7 @@
   "$schema": "https://app.refmd.io/schemas/plugin-manifest-v1.json",
   "id": "me.munenick.outline",
   "name": "$manifest.name",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "publisher": "MuNeNiCK",
   "description": "$manifest.description",
   "format": 1,

@@ -1,6 +1,6 @@
 [package]
 name = "refmd-outline-plugin"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["MuNeNiCK <mune0127@munenick.me>"]

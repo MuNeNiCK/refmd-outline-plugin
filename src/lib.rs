@@ -1923,8 +1923,8 @@ mod tests {
         {
             let mut st = host.state.borrow_mut();
             st.clock_ms = 1_000_000;
-            // Advance 25s per time_now() call so first sync yields after importing 2 docs.
-            st.clock_step_ms = 25_000;
+            // Advance 15s per time_now() call so first sync yields after importing 1 doc.
+            st.clock_step_ms = 15_000;
         }
         host.add_remote_doc("d1", "col-eng", None, "Parent", "Root body");
         host.add_remote_doc("d2", "col-eng", Some("d1"), "Child A", "Body A");
