@@ -241,10 +241,32 @@ impl OutlinePlugin {
 
         if place == "settings" || view_name == "settings" {
             let workspace = self.resolve_workspace(host, params);
-            let cfg = load_config(host, workspace.as_deref())?;
+            // Single `DataPlace::Workspace` read for both config and status counts.
+            let ws_state = workspace
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .and_then(|ws| load_workspace_state(host, ws).ok());
+            let cfg = match ws_state.as_ref().and_then(|st| st.config.clone()) {
+                Some(ws_cfg) => ws_cfg.normalized()?,
+                None => load_config(host, workspace.as_deref())?,
+            };
             let saved_base_url = cfg.base_url.clone();
-            let (synced_count, remote_total) =
-                Self::load_status_counts(host, workspace.as_deref(), &cfg.collection_id);
+            let (synced_count, remote_total) = ws_state
+                .map(|st| {
+                    let col_id = cfg.collection_id.trim();
+                    let synced = st
+                        .records_by_outline
+                        .values()
+                        .filter(|r| {
+                            col_id.is_empty()
+                                || r.collection_id.is_empty()
+                                || r.collection_id == col_id
+                        })
+                        .count();
+                    let total = st.last_remote_total.max(synced);
+                    (synced, total)
+                })
+                .unwrap_or((0, 0));
             let draft = SettingsDraft {
                 workspace,
                 config: cfg,
@@ -562,29 +584,6 @@ impl OutlinePlugin {
                 draft.status_message = err.message;
             }
         }
-    }
-
-    fn load_status_counts<H: HostApi>(
-        host: &H,
-        workspace: Option<&str>,
-        collection_id: &str,
-    ) -> (usize, usize) {
-        workspace
-            .filter(|s| !s.is_empty())
-            .and_then(|ws| load_workspace_state(host, ws).ok())
-            .map(|st| {
-                let col_id = collection_id.trim();
-                let synced = st
-                    .records_by_outline
-                    .values()
-                    .filter(|r| {
-                        col_id.is_empty() || r.collection_id.is_empty() || r.collection_id == col_id
-                    })
-                    .count();
-                let total = st.last_remote_total.max(synced);
-                (synced, total)
-            })
-            .unwrap_or((0, 0))
     }
 
     fn run_connect_and_load_collections<H: HostApi>(

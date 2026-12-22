@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "refmd-outline-plugin"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64",
  "refmd-sdk",

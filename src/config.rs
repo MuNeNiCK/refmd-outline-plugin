@@ -236,16 +236,17 @@ pub struct SyncedDocRecord {
     pub base_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_text: Option<String>,
-    /// Maps Outline attachment UUID -> RefMD local attachment URL so repeated
-    /// syncs never duplicate images and pushes back to Outline restore original
-    /// Outline attachment URLs cleanly.
+    /// Legacy v0.1.8 fields — kept for backward-compatible deserialization only;
+    /// new writes store attachment maps per-document in `DocumentLinkMeta` to keep
+    /// `WorkspaceSyncState` tiny and fast.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub imported_attachments: BTreeMap<String, String>,
-    /// Outline attachment UUIDs that permanently failed to download (e.g. 404 /
-    /// missing permission) or were removed locally, so image sync never loops
-    /// infinitely retrying them. Cleared on "Reset sync state".
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub skipped_attachments: BTreeSet<String>,
+    /// True once all Outline images referenced by this document's current
+    /// revision have been imported or permanently skipped.
+    #[serde(default)]
+    pub images_done: bool,
 }
 
 impl SyncedDocRecord {
@@ -274,6 +275,12 @@ pub struct DocumentLinkMeta {
     pub base_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_text: Option<String>,
+    /// Maps Outline attachment UUID -> RefMD local attachment URL for this document.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub imported_attachments: BTreeMap<String, String>,
+    /// Outline attachment UUIDs permanently skipped for this document.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub skipped_attachments: BTreeSet<String>,
 }
 
 /// Persistent sync state stored in `DataPlace::Workspace(workspace_id)`.
