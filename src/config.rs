@@ -304,6 +304,24 @@ pub struct WorkspaceSyncState {
     pub last_remote_total: usize,
 }
 
+/// Loads configuration strictly from local plugin settings (skipping the
+/// `DataPlace::Workspace` read when the caller already loaded `WorkspaceSyncState`).
+pub fn load_config_from_settings<H: HostApi>(
+    host: &H,
+    workspace: Option<&str>,
+) -> Result<OutlineConfig, Error> {
+    let env = load_settings_envelope(host)?;
+    if let Some(ws) = workspace.filter(|s| !s.is_empty())
+        && let Some(cfg) = env.by_workspace.get(ws)
+    {
+        return cfg.clone().normalized();
+    }
+    if let Some(cfg) = env.default {
+        return cfg.normalized();
+    }
+    OutlineConfig::default().normalized()
+}
+
 /// Loads configuration for `workspace` (if provided).
 ///
 /// Priority when `workspace` is `Some(ws)`:

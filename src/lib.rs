@@ -248,7 +248,7 @@ impl OutlinePlugin {
                 .and_then(|ws| load_workspace_state(host, ws).ok());
             let cfg = match ws_state.as_ref().and_then(|st| st.config.clone()) {
                 Some(ws_cfg) => ws_cfg.normalized()?,
-                None => load_config(host, workspace.as_deref())?,
+                None => crate::config::load_config_from_settings(host, workspace.as_deref())?,
             };
             let saved_base_url = cfg.base_url.clone();
             let (synced_count, remote_total) = ws_state
@@ -774,6 +774,13 @@ impl OutlinePlugin {
             );
             msg.push(' ');
             msg.push_str(&suffix);
+        }
+        if let Some(err) = &summary.last_image_error
+            && !summary.paused_for_permission
+        {
+            msg.push_str(" (");
+            msg.push_str(err);
+            msg.push(')');
         }
         if summary.remaining_images > 0 && !summary.paused_for_permission {
             let suffix = locale::t_with(

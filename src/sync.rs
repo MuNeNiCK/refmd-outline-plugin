@@ -63,6 +63,10 @@ pub struct SyncSummary {
     /// True when sync paused waiting for the user to grant a denied origin.
     #[serde(default)]
     pub paused_for_permission: bool,
+    /// Most recent transient/host error during image import (if any), surfaced
+    /// in status text instead of silently retrying without feedback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_image_error: Option<String>,
 }
 
 impl SyncSummary {
@@ -537,6 +541,8 @@ pub fn synchronize_workspace_with_options<H: HostApi>(
         && !config.sync_mode.allows_push();
 
     let mut yielded = false;
+    let mut chunk_images = 0usize;
+    let mut chunk_bytes = 0usize;
 
     if !image_only_continuation {
         let mut folders = FolderIndex::load(host, workspace)?;
@@ -1044,75 +1050,121 @@ pub fn synchronize_workspace_with_options<H: HostApi>(
                     let clean_title = sanitize_title_segment(&remote.title);
                     let remote_norm = normalize_newlines(&remote.text);
 
-                    if let Some(existing_local_id) = unlinked_local_by_path
+                    let mut imported_map = BTreeMap::new();
+                    let mut skipped_set = BTreeSet::new();
+                    let mut final_text = remote_norm.clone();
+                    let mut images_done = !remote_norm.contains("attachments.redirect");
+                    let mut stop_after_doc = false;
+
+                    let doc_id = if let Some(existing_local_id) = unlinked_local_by_path
                         .remove(&(desired_folder.clone(), clean_title.clone()))
                     {
                         let local_full = host.document_get(&existing_local_id)?;
                         let local_norm = normalize_newlines(&local_full.text);
-                        let images_done = !remote_norm.contains("attachments.redirect");
                         if config.sync_mode == SyncMode::PullOnly
                             || local_norm == remote_norm
                             || local_norm.trim().is_empty()
                         {
                             save_text_if_changed(host, &existing_local_id, &remote_norm)?;
-                            let (rec, meta) = build_record_and_meta(
-                                &existing_local_id,
-                                &remote,
-                                &clean_title,
-                                &remote_norm,
-                                BTreeMap::new(),
-                                BTreeSet::new(),
-                                images_done,
-                            );
-                            write_doc_meta(host, &existing_local_id, &meta);
-                            state.records_by_outline.insert(remote.id.clone(), rec);
-                            linked_refmd_ids.insert(existing_local_id);
                             summary.pulled += 1;
                         } else {
                             let merged = merge_three_way("", &local_norm, &remote_norm);
-                            save_text_if_changed(host, &existing_local_id, &merged.text)?;
-                            let (rec, meta) = build_record_and_meta(
-                                &existing_local_id,
-                                &remote,
-                                &clean_title,
-                                &remote_norm,
-                                BTreeMap::new(),
-                                BTreeSet::new(),
-                                images_done,
-                            );
-                            write_doc_meta(host, &existing_local_id, &meta);
-                            state.records_by_outline.insert(remote.id.clone(), rec);
-                            linked_refmd_ids.insert(existing_local_id);
+                            final_text = merged.text;
+                            save_text_if_changed(host, &existing_local_id, &final_text)?;
                             summary.conflicts += usize::from(merged.has_conflicts);
                         }
-                        maybe_checkpoint(host, workspace, &mut state, &mut dirty_since_checkpoint)?;
-                        continue;
+                        existing_local_id
+                    } else {
+                        let folder_id = folders.ensure_path(host, workspace, &desired_folder)?;
+                        let created = host.document_create(&CreateDocument {
+                            workspace: workspace.to_owned(),
+                            title: clean_title.clone(),
+                            kind: None,
+                            parent: folder_id,
+                            text: Some(final_text.clone()),
+                        })?;
+                        summary.created_local += 1;
+                        created.document
+                    };
+
+                    // Import this document's images inline under the shared chunk budget
+                    // so images appear immediately alongside the imported document.
+                    if final_text.contains("attachments.redirect") {
+                        let mut local_img_count = chunk_images;
+                        let outcome = import_outline_images_budgeted(
+                            host,
+                            client,
+                            &doc_id,
+                            &final_text,
+                            &mut imported_map,
+                            &mut skipped_set,
+                            |so_far_bytes| {
+                                let stop = budget_exceeded(host, started_ms, budget_ms)
+                                    || local_img_count >= MAX_IMAGES_PER_CHUNK
+                                    || (chunk_bytes + so_far_bytes) >= MAX_IMAGE_BYTES_PER_CHUNK;
+                                if !stop {
+                                    local_img_count += 1;
+                                }
+                                stop
+                            },
+                        );
+                        chunk_images += outcome.imported + outcome.permanent_failed;
+                        chunk_bytes += outcome.bytes_transferred;
+                        summary.images_imported += outcome.imported;
+                        summary.images_failed += outcome.permanent_failed;
+                        if outcome.imported > 0 {
+                            final_text = outcome.text;
+                            save_text_if_changed(host, &doc_id, &final_text)?;
+                        }
+                        images_done = !outcome.had_more
+                            && outcome.denied_origin.is_none()
+                            && outcome.backoff_ms.is_none();
+                        if let Some(origin) = outcome.denied_origin {
+                            summary.denied_origins.insert(origin);
+                            summary.paused_for_permission = true;
+                            stop_after_doc = true;
+                        } else if let Some(delay) = outcome.backoff_ms {
+                            summary.continue_delay_ms = summary.continue_delay_ms.max(delay);
+                            if outcome.last_error.is_some() {
+                                summary.last_image_error = outcome.last_error;
+                            }
+                            stop_after_doc = true;
+                        } else if !images_done {
+                            stop_after_doc = true;
+                        }
                     }
 
-                    let folder_id = folders.ensure_path(host, workspace, &desired_folder)?;
-                    let created = host.document_create(&CreateDocument {
-                        workspace: workspace.to_owned(),
-                        title: clean_title.clone(),
-                        kind: None,
-                        parent: folder_id,
-                        text: Some(remote_norm.clone()),
-                    })?;
-
-                    let images_done = !remote_norm.contains("attachments.redirect");
+                    let base_for_record = if imported_map.is_empty() {
+                        remote_norm.clone()
+                    } else {
+                        localize_known_outline_images(
+                            &remote_norm,
+                            client.base_url(),
+                            &imported_map,
+                        )
+                    };
                     let (rec, meta) = build_record_and_meta(
-                        &created.document,
+                        &doc_id,
                         &remote,
                         &clean_title,
-                        &remote_norm,
-                        BTreeMap::new(),
-                        BTreeSet::new(),
+                        &base_for_record,
+                        imported_map,
+                        skipped_set,
                         images_done,
                     );
-                    write_doc_meta(host, &created.document, &meta);
+                    write_doc_meta(host, &doc_id, &meta);
                     state.records_by_outline.insert(remote.id.clone(), rec);
-                    linked_refmd_ids.insert(created.document);
-                    summary.created_local += 1;
+                    linked_refmd_ids.insert(doc_id);
+                    if !images_done && !snapshot.pending_image_docs.contains(&remote.id) {
+                        snapshot.pending_image_docs.push_front(remote.id.clone());
+                    }
                     maybe_checkpoint(host, workspace, &mut state, &mut dirty_since_checkpoint)?;
+
+                    if stop_after_doc {
+                        summary.remaining += import_total - (idx + 1);
+                        yielded = true;
+                        break;
+                    }
                 }
             }
         }
@@ -1251,8 +1303,6 @@ pub fn synchronize_workspace_with_options<H: HostApi>(
         let total_img_docs = snapshot
             .initial_image_docs_total
             .max(snapshot.pending_image_docs.len());
-        let mut chunk_images = 0usize;
-        let mut chunk_bytes = 0usize;
 
         while let Some(oid) = snapshot.pending_image_docs.pop_front() {
             if budget_exceeded(host, started_ms, budget_ms)
@@ -1363,6 +1413,9 @@ pub fn synchronize_workspace_with_options<H: HostApi>(
             }
             if let Some(delay) = outcome.backoff_ms {
                 summary.continue_delay_ms = summary.continue_delay_ms.max(delay);
+                if outcome.last_error.is_some() {
+                    summary.last_image_error = outcome.last_error;
+                }
                 snapshot.pending_image_docs.push_front(oid);
                 break;
             }
@@ -1373,7 +1426,7 @@ pub fn synchronize_workspace_with_options<H: HostApi>(
         }
 
         summary.remaining_images = snapshot.pending_image_docs.len();
-    } else if config.sync_mode.allows_pull() && snapshot.pending_image_docs_initialized {
+    } else if config.sync_mode.allows_pull() && !snapshot.pending_image_docs.is_empty() {
         summary.remaining_images = snapshot.pending_image_docs.len();
     }
 
